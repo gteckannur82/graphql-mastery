@@ -1,0 +1,13 @@
+# compiled output
+/dist
+/node_modules
+/coverage
+
+# local data and secrets
+.env
+db.sqlite
+*.sqlite
+
+# logs & OS
+*.log
+.DS_Store

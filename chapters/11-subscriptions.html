@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>11. Real-time Subscriptions · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="11-subscriptions">
+<main><article>
+
+<p class="eyebrow">Chapter 11</p>
+<h1>Real-time Subscriptions</h1>
+<p class="lead">Push events to clients the moment they happen. You'll enable the <code>graphql-ws</code> WebSocket protocol, publish events from mutations, filter them per subscriber, and authenticate WebSocket connections.</p>
+<div class="chapter-meta"><span>⏱ 40 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>How subscriptions work: pub/sub plus a long-lived WebSocket</li>
+    <li>Setting up <code>PubSub</code> as an injectable provider</li>
+    <li><code>@Subscription</code> with <code>filter</code></li>
+    <li>Passing auth tokens over WebSockets via <code>connectionParams</code></li>
+    <li>Scaling subscriptions beyond one server</li>
+  </ul>
+</div>
+
+<h2>How it works</h2>
+<figure class="diagram">
+<svg viewBox="0 0 740 190" role="img" aria-label="Client A subscribes over WebSocket; client B sends a createPost mutation over HTTP; the resolver publishes to PubSub, which pushes the event to client A">
+  <defs><marker id="a11" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="d-arrow-accent"/></marker></defs>
+  <rect x="10" y="20" width="150" height="60" rx="10" class="d-box"/><text x="28" y="48" class="d-text">Client A</text><text x="28" y="66" class="d-sub">subscription postAdded</text>
+  <rect x="10" y="110" width="150" height="60" rx="10" class="d-box"/><text x="28" y="138" class="d-text">Client B</text><text x="28" y="156" class="d-sub">mutation createPost</text>
+  <path d="M162 140 H 278" class="d-line-accent" marker-end="url(#a11)"/><text x="186" y="132" class="d-mono">HTTP</text>
+  <rect x="280" y="110" width="170" height="60" rx="10" class="d-box-accent"/><text x="298" y="138" class="d-text">createPost()</text><text x="298" y="156" class="d-sub">pubSub.publish(…)</text>
+  <path d="M452 140 H 528" class="d-line-accent" marker-end="url(#a11)"/>
+  <rect x="530" y="80" width="200" height="60" rx="10" class="d-box-accent"/><text x="550" y="108" class="d-text">PubSub</text><text x="550" y="126" class="d-sub">in-memory → Redis in prod</text>
+  <path d="M600 78 C 600 30, 300 30, 164 46" class="d-line-accent" marker-end="url(#a11)" stroke-dasharray="5 4"/><text x="330" y="26" class="d-mono">WebSocket push (graphql-ws)</text>
+</svg>
+<figcaption>Subscribers listen on a WebSocket. Mutations publish events. PubSub delivers them.</figcaption>
+</figure>
+
+<h2>1. Install</h2>
+<script type="text/x-code" data-lang="bash">
+  npm i graphql-subscriptions graphql-ws ws
+</script>
+
+<h2>2. A shared PubSub provider</h2>
+<p>Make PubSub injectable (instead of a module-level <code>new PubSub()</code>) so you can swap in Redis later without touching resolvers:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/pubsub/pubsub.module.ts">
+  import { Global, Module } from '@nestjs/common';
+  import { PubSub } from 'graphql-subscriptions';
+  import type { Post } from '../posts/post.entity.js';
+
+  export const PUB_SUB = 'PUB_SUB';
+
+  /** Event name → payload shape. Keeps publish/subscribe type-safe. */
+  export type PubSubEvents = {
+    postAdded: { postAdded: Post };
+  };
+
+  @Global() // inject PUB_SUB anywhere without importing this module
+  @Module({
+    providers: [{ provide: PUB_SUB, useValue: new PubSub<PubSubEvents>() }],
+    exports: [PUB_SUB],
+  })
+  export class PubSubModule {}
+</script>
+<p>Add <code>PubSubModule</code> to <code>AppModule</code>'s <code>imports</code>.</p>
+
+<h2>3. Enable WebSockets in the GraphQL config</h2>
+<p>Update the <code>useFactory</code> in <code>src/app.module.ts</code>. Two things change: a <code>subscriptions</code> block, and a <code>context</code> that works for both HTTP and WebSocket requests:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts (add this import)">
+  import type { Context as WsContext } from 'graphql-ws';
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts (GraphQLModule.forRootAsync)">
+      GraphQLModule.forRootAsync<ApolloDriverConfig>({
+        driver: ApolloDriver,
+        imports: [UsersModule, PostsModule],
+        inject: [UsersService, PostsService],
+        useFactory: (usersService: UsersService, postsService: PostsService) => ({
+          autoSchemaFile: join(process.cwd(), 'src/schema.gql'),
+          sortSchema: true,
+          playground: false,
+          plugins: [ApolloServerPluginLandingPageLocalDefault()],
+          formatError: formatGqlError,
+          includeStacktraceInErrorResponses: process.env.NODE_ENV !== 'production',
+
+          subscriptions: {
+            'graphql-ws': {
+              // Runs once when a WebSocket connects. The client sends its token
+              // in connectionParams (browsers can't set headers on WebSockets).
+              onConnect: (ctx: WsContext) => {
+                (ctx.extra as Record<string, unknown>).authorization =
+                  ctx.connectionParams?.authorization;
+              },
+            },
+          },
+
+          // HTTP requests get { req }; WebSocket operations get { extra }.
+          // We build a request-like object for WS so guards work unchanged.
+          context: ({ req, extra }: { req?: Request; extra?: { authorization?: string } }) => ({
+            req: req ?? ({ headers: { authorization: extra?.authorization } } as unknown as Request),
+            loaders: createLoaders(usersService, postsService),
+          }),
+        }),
+      }),
+</script>
+<div class="callout tip">
+  <strong class="title">The trick that keeps guards simple</strong>
+  <p><code>GqlAuthGuard</code> reads <code>ctx.req.headers.authorization</code>. For WebSocket operations we create a small fake <code>req</code> with the token copied from <code>connectionParams</code>. The same guard and the same <code>@CurrentUser()</code> then work for queries, mutations <em>and</em> subscriptions.</p>
+</div>
+
+<h2>4. Publish and subscribe</h2>
+<p>In <code>PostsResolver</code>: inject PubSub, publish after creating a <em>published</em> post, and add the subscription:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts (changes)">
+  import { Inject, UseGuards } from '@nestjs/common';
+  import { Args, Context, ID, Int, Mutation, Parent, Query, ResolveField, Resolver, Subscription } from '@nestjs/graphql';
+  import { PubSub } from 'graphql-subscriptions';
+  import { PUB_SUB } from '../pubsub/pubsub.module.js';
+  import type { PubSubEvents } from '../pubsub/pubsub.module.js';
+  import { PostStatus } from './post-status.enum.js';
+
+  @Resolver(() => Post)
+  export class PostsResolver {
+    constructor(
+      private readonly postsService: PostsService,
+      @Inject(PUB_SUB) private readonly pubSub: PubSub<PubSubEvents>,
+    ) {}
+
+    @Mutation(() => Post)
+    @UseGuards(GqlAuthGuard)
+    async createPost(
+      @Args('input') input: CreatePostInput,
+      @CurrentUser() user: JwtPayload,
+    ): Promise<Post> {
+      const post = await this.postsService.create(input, user.sub);
+      if (post.status === PostStatus.PUBLISHED) {
+        await this.pubSub.publish('postAdded', { postAdded: post });
+      }
+      return post;
+    }
+
+    @Subscription(() => Post, {
+      description: 'Fires when a published post is created. Optionally only for one author.',
+      // return true to deliver this event to this subscriber
+      filter: (payload: { postAdded: Post }, variables: { authorId?: string }) =>
+        !variables.authorId || payload.postAdded.authorId === variables.authorId,
+    })
+    postAdded(
+      @Args('authorId', { type: () => ID, nullable: true }) _authorId?: string,
+    ) {
+      return this.pubSub.asyncIterableIterator('postAdded');
+    }
+
+    // …the rest of the resolver is unchanged
+  }
+</script>
+<div class="callout note">
+  <strong class="title">The payload key must match the field name</strong>
+  <p>We publish <code>{ postAdded: post }</code> because the subscription field is called <code>postAdded</code>. GraphQL reads the value from that key. (Alternatively, pass a <code>resolve</code> option to <code>@Subscription</code> to transform the payload.)</p>
+</div>
+<p>Notice that <code>author</code> on the pushed post still works. Each event goes through the normal field resolvers, including our DataLoader.</p>
+<div class="callout warn">
+  <strong class="title">Older tutorials use <code>asyncIterator</code></strong>
+  <p><code>graphql-subscriptions</code> v3 renamed <code>pubSub.asyncIterator()</code> to <code>pubSub.asyncIterableIterator()</code>. If your editor says the method doesn't exist, check which version you installed.</p>
+</div>
+
+<h2>5. Try it</h2>
+<h3>Option A: Apollo Sandbox</h3>
+<ol class="steps">
+  <li>Open a Sandbox tab and run:
+<script type="text/x-code" data-lang="graphql">
+  subscription { postAdded { id title author { name } } }
+</script>
+  It shows "Listening…". If it can't connect, click the gear icon next to the URL and set the subscription URL to <code>ws://localhost:3000/graphql</code> with the <strong>graphql-ws</strong> implementation.</li>
+  <li>In a <em>second</em> Sandbox tab, log in, set the <code>Authorization</code> header and run <code>createPost</code> with <code>status: PUBLISHED</code>.</li>
+  <li>Switch back. The event is there.</li>
+</ol>
+
+<h3>Option B: a tiny Node listener</h3>
+<p>Node 22 has a built-in <code>WebSocket</code>, so this works without extra packages:</p>
+<script type="text/x-code" data-lang="js" data-file="server/scripts/listen.mjs">
+  import { createClient } from 'graphql-ws';
+
+  const client = createClient({
+    url: 'ws://localhost:3000/graphql',
+    connectionParams: { authorization: process.env.TOKEN ? `Bearer ${process.env.TOKEN}` : '' },
+  });
+
+  console.log('Listening for new posts… (Ctrl+C to stop)');
+  client.subscribe(
+    { query: 'subscription { postAdded { title author { name } } }' },
+    {
+      next: (msg) => console.log('📨', JSON.stringify(msg.data)),
+      error: (err) => console.error('❌', err),
+      complete: () => console.log('done'),
+    },
+  );
+</script>
+<script type="text/x-code" data-lang="bash">
+  node scripts/listen.mjs
+</script>
+
+<h2>6. Guarded subscriptions</h2>
+<p>Thanks to the context trick, protecting a subscription is the same as protecting a query:</p>
+<script type="text/x-code" data-lang="ts" data-file="Example">
+  @Subscription(() => Post, {
+    filter: (payload: { postAdded: Post }, _vars, context: GqlContext) =>
+      payload.postAdded.authorId !== context.req.user?.sub, // don't notify me about my own posts
+  })
+  @UseGuards(GqlAuthGuard)
+  postAddedForMe() {
+    return this.pubSub.asyncIterableIterator('postAdded');
+  }
+</script>
+<p>The client must send <code>connectionParams: { authorization: 'Bearer …' }</code> when it opens the socket. You'll do that in React in Chapter 16.</p>
+
+<h2>7. Production notes</h2>
+<ul>
+  <li><strong>The in-memory <code>PubSub</code> only works with one server process.</strong> With two instances behind a load balancer, an event published on instance A never reaches subscribers on B. Use a shared broker such as <code>graphql-redis-subscriptions</code> (Redis). Because PubSub is injected, you only change the provider.</li>
+  <li><strong>Loaders live per operation.</strong> A long-running subscription keeps its loaders, so cached users can go stale. For long-lived subscriptions, call <code>loaders.userById.clearAll()</code> or resolve fresh data in the subscription's <code>resolve</code>.</li>
+  <li><strong>Subscriptions are not a database.</strong> Clients that were offline miss events. Re-fetch with a query on reconnect.</li>
+  <li>Consider plain polling (<code>pollInterval</code> in Apollo Client) for data that changes every few minutes. It's simpler to run.</li>
+</ul>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add <code>postUpdated(id: ID!): Post!</code> that fires when that post changes</summary>
+<script type="text/x-code" data-lang="ts" data-file="pubsub.module.ts">
+  export type PubSubEvents = {
+    postAdded: { postAdded: Post };
+    postUpdated: { postUpdated: Post };
+  };
+</script>
+<script type="text/x-code" data-lang="ts" data-file="posts.resolver.ts">
+  // in updatePost, after saving:
+  const post = await this.postsService.update(id, input, user);
+  await this.pubSub.publish('postUpdated', { postUpdated: post });
+  return post;
+
+  @Subscription(() => Post, {
+    filter: (payload: { postUpdated: Post }, variables: { id: string }) =>
+      payload.postUpdated.id === variables.id,
+  })
+  postUpdated(@Args('id', { type: () => ID }) _id: string) {
+    return this.pubSub.asyncIterableIterator('postUpdated');
+  }
+</script>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why send the token in <code>connectionParams</code> rather than a header?</summary>
+<p>The browser <code>WebSocket</code> API doesn't let you set custom headers. <code>graphql-ws</code> sends <code>connectionParams</code> in its first <code>connection_init</code> message instead.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> What does a subscription's <code>filter</code> receive?</summary>
+<p>The published payload, the subscriber's variables, and the subscriber's context. Return <code>true</code> to deliver the event to that subscriber.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

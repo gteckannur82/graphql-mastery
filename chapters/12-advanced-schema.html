@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>12. Advanced Schema Design · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="12-advanced-schema">
+<main><article>
+
+<p class="eyebrow">Chapter 12</p>
+<h1>Advanced Schema Design</h1>
+<p class="lead">Interfaces, unions, custom scalars, field middleware and query-depth limits: the tools that separate a working schema from a well-designed one.</p>
+<div class="chapter-meta"><span>⏱ 45 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li><code>@InterfaceType</code> and a global <code>node(id)</code> lookup</li>
+    <li>Union types with <code>createUnionType</code> for a search feature</li>
+    <li>Custom scalars that validate their input</li>
+    <li>Field middleware and <code>@HideField</code></li>
+    <li>Protecting the server from abusive queries with depth limits</li>
+    <li>Schema design principles that age well</li>
+  </ul>
+</div>
+
+<h2>1. Interfaces: a shared <code>Node</code> type</h2>
+<p>Many APIs expose a <code>Node</code> interface so any object can be re-fetched by id. Define it once:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/common/node.interface.ts">
+  import { Field, ID, InterfaceType } from '@nestjs/graphql';
+
+  @InterfaceType({
+    description: 'An object with a unique ID',
+    // Tell GraphQL which concrete type an object is. Returning the type NAME
+    // avoids importing User/Post here (no circular imports).
+    resolveType: (value: Record<string, unknown>) => ('email' in value ? 'User' : 'Post'),
+  })
+  export abstract class Node {
+    @Field(() => ID)
+    id: string;
+  }
+</script>
+<p>Have both entities implement it. Only the <code>@ObjectType</code> line changes:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/users/user.entity.ts and src/posts/post.entity.ts">
+  import { Node } from '../common/node.interface.js';
+
+  @ObjectType({ implements: () => [Node] })
+  export class User { /* …unchanged… */ }
+
+  @ObjectType({ description: 'A blog post', implements: () => [Node] })
+  export class Post { /* …unchanged… */ }
+</script>
+
+<h2>2. Unions: one search box for everything</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/search/search-result.union.ts">
+  import { createUnionType } from '@nestjs/graphql';
+  import { Post } from '../posts/post.entity.js';
+  import { User } from '../users/user.entity.js';
+
+  export const SearchResult = createUnionType({
+    name: 'SearchResult',
+    types: () => [User, Post] as const,
+    resolveType(value: User | Post) {
+      if ('email' in value) return User;
+      return Post;
+    },
+  });
+</script>
+<p>Add a name search to <code>UsersService</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.service.ts (add)">
+  import { In, Like, Repository } from 'typeorm';
+
+    search(term: string): Promise<User[]> {
+      return this.usersRepo.find({ where: { name: Like(`%${term}%`) }, take: 10 });
+    }
+</script>
+<p>Then a small search module with both the union search and the <code>node</code> lookup:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/search/search.resolver.ts">
+  import { BadRequestException } from '@nestjs/common';
+  import { Args, ID, Query, Resolver } from '@nestjs/graphql';
+  import { Node } from '../common/node.interface.js';
+  import { PostsArgs } from '../posts/dto/posts.args.js';
+  import { PostStatus } from '../posts/post-status.enum.js';
+  import { PostsService } from '../posts/posts.service.js';
+  import { UsersService } from '../users/users.service.js';
+  import { SearchResult } from './search-result.union.js';
+
+  @Resolver()
+  export class SearchResolver {
+    constructor(
+      private readonly usersService: UsersService,
+      private readonly postsService: PostsService,
+    ) {}
+
+    @Query(() => [SearchResult], { description: 'Search users and posts at once' })
+    async search(@Args('term') term: string): Promise<Array<typeof SearchResult>> {
+      if (term.trim().length < 2) throw new BadRequestException('Search term too short');
+      const args = Object.assign(new PostsArgs(), { search: term, take: 10, status: PostStatus.PUBLISHED });
+      const [users, posts] = await Promise.all([
+        this.usersService.search(term),
+        this.postsService.findPaginated(args),
+      ]);
+      return [...users, ...posts.items];
+    }
+
+    @Query(() => Node, { nullable: true, description: 'Fetch any object by id' })
+    async node(@Args('id', { type: () => ID }) id: string): Promise<Node | null> {
+      return (await this.usersService.findOne(id)) ?? (await this.postsService.findOne(id));
+    }
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/search/search.module.ts">
+  import { Module } from '@nestjs/common';
+  import { PostsModule } from '../posts/posts.module.js';
+  import { UsersModule } from '../users/users.module.js';
+  import { SearchResolver } from './search.resolver.js';
+
+  @Module({
+    imports: [UsersModule, PostsModule],
+    providers: [SearchResolver],
+  })
+  export class SearchModule {}
+</script>
+<p>Add <code>SearchModule</code> to <code>AppModule</code>'s imports, then query with inline fragments:</p>
+<script type="text/x-code" data-lang="graphql">
+  query Search($term: String!) {
+    search(term: $term) {
+      __typename
+      ... on User { id name }
+      ... on Post { id title author { name } }
+    }
+    node(id: "paste-any-user-or-post-id") {
+      __typename
+      id
+      ... on Post { title }
+    }
+  }
+</script>
+<div class="callout tip">
+  <strong class="title">Interface or union?</strong>
+  <p>Use an <strong>interface</strong> when the types share fields that clients query in common (<code>id</code>, <code>createdAt</code>). Use a <strong>union</strong> when they're unrelated types that just appear in the same list or result.</p>
+</div>
+
+<h2>3. Custom scalars</h2>
+<p>A scalar can validate and normalize a value wherever it's used, so you write the check once and no resolver ever sees a bad value. Here's a <code>HexColor</code> scalar:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/common/scalars/hex-color.scalar.ts">
+  import { GraphQLError, GraphQLScalarType, Kind } from 'graphql';
+
+  const HEX = /^#[0-9a-fA-F]{6}$/;
+
+  function check(value: unknown): string {
+    if (typeof value !== 'string' || !HEX.test(value)) {
+      throw new GraphQLError(`HexColor must look like #a1b2c3, got: ${String(value)}`);
+    }
+    return value.toLowerCase();
+  }
+
+  export const HexColor = new GraphQLScalarType<string, string>({
+    name: 'HexColor',
+    description: 'A 6-digit hex color, e.g. #e10098',
+    serialize: check,                 // server → client
+    parseValue: check,                // client variables → server
+    parseLiteral(ast) {               // inline literals in the query text
+      if (ast.kind !== Kind.STRING) throw new GraphQLError('HexColor must be a string');
+      return check(ast.value);
+    },
+  });
+</script>
+<p>Use it like any type. Add an accent color to users:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/users/user.entity.ts (addition)">
+  import { HexColor } from '../common/scalars/hex-color.scalar.js';
+
+    @Column({ type: 'varchar', nullable: true })
+    @Field(() => HexColor, { nullable: true })
+    accentColor?: string | null;
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.resolver.ts (addition)">
+  import { Mutation } from '@nestjs/graphql';
+  import { CurrentUser } from '../common/decorators/current-user.decorator.js';
+  import { HexColor } from '../common/scalars/hex-color.scalar.js';
+  import type { JwtPayload } from '../auth/jwt-payload.js';
+
+    @Mutation(() => User)
+    @UseGuards(GqlAuthGuard)
+    async setAccentColor(
+      @Args('color', { type: () => HexColor }) color: string,
+      @CurrentUser() me: JwtPayload,
+    ): Promise<User> {
+      return this.usersService.update(me.sub, { accentColor: color });
+    }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.service.ts (add)">
+  import { NotFoundException } from '@nestjs/common';
+
+    async update(id: string, data: Partial<Pick<User, 'name' | 'accentColor'>>): Promise<User> {
+      const user = await this.findOne(id);
+      if (!user) throw new NotFoundException('User not found');
+      Object.assign(user, data);
+      return this.usersRepo.save(user);
+    }
+</script>
+<p>Try <code>setAccentColor(color: "#E10098")</code> (stored lowercase) and <code>setAccentColor(color: "pink")</code> (rejected before your resolver runs).</p>
+<div class="callout note">
+  <strong class="title">Ready-made scalars</strong>
+  <p>The <code>graphql-scalars</code> package has dozens: <code>EmailAddress</code>, <code>URL</code>, <code>PositiveInt</code>, <code>JSON</code>, <code>UUID</code>… Use them the same way: <code>@Field(() =&gt; GraphQLEmailAddress)</code>.</p>
+</div>
+
+<h2>4. Field middleware</h2>
+<p>Field middleware wraps the resolution of individual fields: logging, masking, formatting. It runs <em>every time</em> the field resolves.</p>
+<script type="text/x-code" data-lang="ts" data-file="src/common/middleware/mask-email.middleware.ts">
+  import { FieldMiddleware, MiddlewareContext, NextFn } from '@nestjs/graphql';
+
+  /** ada@example.com → a**@example.com */
+  export const maskEmailMiddleware: FieldMiddleware = async (_ctx: MiddlewareContext, next: NextFn) => {
+    const value: unknown = await next();
+    if (typeof value !== 'string') return value;
+    const [name, domain] = value.split('@');
+    return `${name[0]}${'*'.repeat(Math.max(1, name.length - 1))}@${domain}`;
+  };
+</script>
+<script type="text/x-code" data-lang="ts" data-file="Usage on any @Field">
+  @Field({ middleware: [maskEmailMiddleware] })
+  email: string;
+</script>
+<p>Related: <code>@HideField()</code> explicitly excludes a property from the schema, which is useful when the CLI plugin would otherwise expose it automatically.</p>
+
+<h2>5. Protect against abusive queries</h2>
+<p>Because the schema is a graph, a client can write a query that loops forever:</p>
+<script type="text/x-code" data-lang="graphql" data-file="A malicious query">
+  { posts { items { author { posts { author { posts { author { posts { title } } } } } } } } }
+</script>
+<p>Every level multiplies the work. Limit the depth with a validation rule:</p>
+<script type="text/x-code" data-lang="bash">
+  npm i graphql-depth-limit
+  npm i -D @types/graphql-depth-limit
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts (inside useFactory's returned object)">
+  import depthLimit from 'graphql-depth-limit';
+
+          validationRules: [depthLimit(7)],
+</script>
+<p>The malicious query now fails validation with "exceeds maximum operation depth of 7". Chapter 20 adds <strong>complexity limits</strong> and rate limiting on top.</p>
+
+<h2>6. Schema design principles</h2>
+<table>
+  <thead><tr><th>Principle</th><th>In practice</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Design for the client, not the database</strong></td><td>Expose <code>author: User!</code>, not <code>authorId</code>. Name fields for what screens need.</td></tr>
+    <tr><td><strong>Be specific</strong></td><td><code>publishPost(id)</code> beats <code>updatePost(input: {status: PUBLISHED})</code> when publishing has rules and side effects.</td></tr>
+    <tr><td><strong>Nullability is a contract</strong></td><td>Start nullable where failure is possible; making a field non-null later is safe, the reverse breaks clients.</td></tr>
+    <tr><td><strong>Never break, only deprecate</strong></td><td>Add new fields, mark old ones <code>deprecationReason</code>, remove only after usage hits zero.</td></tr>
+    <tr><td><strong>Paginate every unbounded list</strong></td><td>Lists that can grow forever get <code>take</code>/<code>skip</code> or a connection, plus a max page size.</td></tr>
+    <tr><td><strong>Use input objects for mutations</strong></td><td>One <code>input</code> argument and one payload type per mutation evolves gracefully.</td></tr>
+    <tr><td><strong>Consistent naming</strong></td><td>camelCase fields, PascalCase types, SCREAMING_CASE enum values, verb-first mutations.</td></tr>
+  </tbody>
+</table>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a <code>Timestamped</code> interface with <code>createdAt</code> and make <code>Post</code> implement both <code>Node</code> and <code>Timestamped</code></summary>
+<script type="text/x-code" data-lang="ts" data-file="Solution">
+  @InterfaceType({ resolveType: (v: Record<string, unknown>) => ('email' in v ? 'User' : 'Post') })
+  export abstract class Timestamped {
+    @Field()
+    createdAt: Date;
+  }
+
+  @ObjectType({ implements: () => [Node, Timestamped] })
+  export class Post { /* … */ }
+</script>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Write a <code>Slug</code> scalar (lowercase letters, digits, dashes)</summary>
+<p>Copy <code>HexColor</code>, change the regex to <code>/^[a-z0-9]+(?:-[a-z0-9]+)*$/</code> and the name to <code>Slug</code>.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why does the client need <code>__typename</code> or inline fragments for unions?</summary>
+<p>Each item could be any member type, so the client must say which fields to fetch <em>per type</em> (<code>... on Post</code>) and check <code>__typename</code> to know what it got.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> When does a scalar's <code>parseLiteral</code> run vs <code>parseValue</code>?</summary>
+<p><code>parseLiteral</code> handles values written inline in the query text, like <code>color: "#fff000"</code>. <code>parseValue</code> handles values passed as JSON variables. <code>serialize</code> converts outgoing values.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

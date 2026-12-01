@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>GraphQL Mastery · NestJS + React, from A to Z</title>
+<meta name="description" content="A complete, hands-on guide to GraphQL with a NestJS backend and a React + Apollo Client frontend.">
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="assets/style.css">
+</head>
+<body data-root="" data-page="home">
+<main>
+<article>
+
+<section class="hero">
+  <p class="eyebrow">A to Z · hands-on · copy-paste friendly</p>
+  <h1>Learn <em>GraphQL</em> from scratch with NestJS &amp; React.</h1>
+  <p class="lead">Twenty-two chapters that take you from "what is a query?" to a production-ready, real-time, type-safe full-stack app. Every step has code you can copy, paste, run and break.</p>
+  <div class="hero-actions">
+    <a class="btn primary" data-resume href="chapters/01-what-is-graphql.html">Start chapter 1 →</a>
+    <a class="btn" href="chapters/22-mastery.html">Jump to the cheatsheet</a>
+  </div>
+  <div class="stack-pills">
+    <span>GraphQL</span><span>NestJS 12</span><span>Apollo Server 5</span><span>TypeORM + SQLite</span><span>JWT auth</span><span>DataLoader</span><span>graphql-ws</span><span>React 19 + Vite</span><span>Apollo Client 4</span><span>GraphQL Codegen</span><span>Vitest</span><span>Docker</span>
+  </div>
+</section>
+
+<h2 id="what-you-build">What you'll build</h2>
+<p>You'll build <strong>DevNotes</strong>, a small multi-user blogging app. It's small enough to finish and big enough to cover every concept that matters in real projects:</p>
+
+<figure class="diagram">
+<svg viewBox="0 0 760 250" role="img" aria-label="Architecture: React app with Apollo Client talks to a NestJS GraphQL server over HTTP and WebSocket; the server uses resolvers, services, DataLoader and a SQLite database">
+  <defs>
+    <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="d-arrow-accent"/></marker>
+  </defs>
+  <rect x="10" y="40" width="210" height="170" rx="12" class="d-box"/>
+  <text x="30" y="72" class="d-text">React + Vite</text>
+  <text x="30" y="92" class="d-sub">client/</text>
+  <rect x="30" y="108" width="170" height="38" rx="8" class="d-box-accent"/>
+  <text x="44" y="132" class="d-mono">Apollo Client 4</text>
+  <text x="30" y="172" class="d-sub">useQuery · useMutation</text>
+  <text x="30" y="190" class="d-sub">useSubscription · cache</text>
+
+  <path d="M222 110 H 318" class="d-line-accent" marker-end="url(#ah)"/>
+  <text x="232" y="100" class="d-mono">HTTP POST</text>
+  <path d="M222 160 H 318" class="d-line-accent" marker-end="url(#ah)" stroke-dasharray="5 4"/>
+  <text x="232" y="150" class="d-mono">WebSocket</text>
+  <text x="240" y="186" class="d-sub">/graphql</text>
+
+  <rect x="320" y="20" width="270" height="210" rx="12" class="d-box"/>
+  <text x="340" y="52" class="d-text">NestJS + Apollo Server</text>
+  <text x="340" y="72" class="d-sub">server/</text>
+  <rect x="340" y="86" width="230" height="34" rx="8" class="d-box-accent"/>
+  <text x="354" y="108" class="d-mono">Schema (code-first)</text>
+  <rect x="340" y="128" width="110" height="34" rx="8" class="d-box-accent"/>
+  <text x="354" y="150" class="d-mono">Resolvers</text>
+  <rect x="460" y="128" width="110" height="34" rx="8" class="d-box-accent"/>
+  <text x="474" y="150" class="d-mono">Guards</text>
+  <rect x="340" y="170" width="110" height="34" rx="8" class="d-box-accent"/>
+  <text x="354" y="192" class="d-mono">Services</text>
+  <rect x="460" y="170" width="110" height="34" rx="8" class="d-box-accent"/>
+  <text x="474" y="192" class="d-mono">DataLoader</text>
+
+  <path d="M592 125 H 648" class="d-line-accent" marker-end="url(#ah)"/>
+  <rect x="650" y="80" width="100" height="90" rx="12" class="d-box"/>
+  <text x="668" y="118" class="d-text">SQLite</text>
+  <text x="668" y="138" class="d-sub">→ Postgres</text>
+</svg>
+<figcaption>The DevNotes architecture you'll have by the end of Part 3.</figcaption>
+</figure>
+
+<div class="feature-grid">
+  <div class="feature"><h4>Users &amp; JWT auth</h4><p>Register, log in, <code>me</code> query, guards, roles and a <code>@CurrentUser()</code> decorator.</p></div>
+  <div class="feature"><h4>Posts with relations</h4><p>Authors, field resolvers and N+1-free loading with DataLoader.</p></div>
+  <div class="feature"><h4>Search &amp; pagination</h4><p>Filtering args, a generic paginated type and "Load more" in React.</p></div>
+  <div class="feature"><h4>Live updates</h4><p>Subscriptions over <code>graphql-ws</code>, authenticated WebSockets.</p></div>
+  <div class="feature"><h4>Type-safe client</h4><p>GraphQL Codegen generates types for every query you write.</p></div>
+  <div class="feature"><h4>Tests &amp; deploy</h4><p>Unit and e2e tests, security hardening, Docker and Postgres.</p></div>
+</div>
+
+<h2 id="curriculum">The curriculum</h2>
+<p>Work through the parts in order. Each chapter builds on the code from the one before it, so the app grows with you.</p>
+<div class="parts-grid" data-parts-grid></div>
+
+<h2 id="how-to-use">How to use this guide</h2>
+<ol class="steps">
+  <li><strong>Type along, don't just read.</strong> Every code block has a file path at the top and a <em>Copy</em> button. Paste it into that file in your project.</li>
+  <li><strong>Run it after every section.</strong> GraphQL is easiest to learn by firing queries at your own server and watching what comes back.</li>
+  <li><strong>Do the exercises.</strong> Each chapter ends with exercises and quiz questions. Solutions are hidden in collapsible boxes — try first.</li>
+  <li><strong>Mark chapters complete.</strong> Your progress is saved in this browser and shown in the sidebar.</li>
+</ol>
+
+<h2 id="prerequisites">Prerequisites</h2>
+<ul>
+  <li>Comfortable with <strong>JavaScript</strong> and basic <strong>TypeScript</strong> (types, interfaces, classes).</li>
+  <li>You've used <strong>React</strong> hooks (<code>useState</code>, <code>useEffect</code>) before.</li>
+  <li><strong>Node.js 20 or 22 LTS</strong> and npm installed. Check with <code>node -v</code>.</li>
+  <li>No GraphQL or NestJS experience needed. We start at zero.</li>
+</ul>
+
+<div class="callout note">
+  <strong class="title">About versions</strong>
+  <p>Code is tested against <strong>NestJS 12</strong> (ES modules, Vitest), <strong>@nestjs/graphql 14 / Apollo Server 5</strong>, <strong>TypeORM 1.x</strong>, <strong>Apollo Client 4</strong>, <strong>React 19</strong>, <strong>React Router 8</strong>, <strong>Vite 8</strong> and <strong>GraphQL Codegen 8</strong>, on Node 22. If a newer major version is out when you read this and something doesn't compile, check that library's migration guide. The GraphQL concepts don't change.</p>
+</div>
+
+<h2 id="reference-code">Finished reference code</h2>
+<p>This guide's repository also contains the <strong>complete, working app</strong> as it looks at the end of the guide: <code>server/</code> (NestJS) and <code>client/</code> (React). Every chapter's code was built and run there, with unit, e2e and component tests passing. If your code doesn't work, compare it with the matching file in the reference app.</p>
+<script type="text/x-code" data-lang="bash">
+  # run the finished app (two terminals)
+  cd server && npm install && npm install-scripts approve better-sqlite3 && npm rebuild better-sqlite3
+  cp .env.example .env      # then set JWT_SECRET to any long random string
+  npm run start:dev
+
+  cd client && npm install && npm run dev
+</script>
+
+<h2 id="project-layout">Final project layout</h2>
+<p>Everything lives in one folder with two apps side by side:</p>
+<script type="text/x-code" data-lang="text" data-file="learn_graphql/">
+  learn_graphql/
+  ├── index.html            ← this guide
+  ├── chapters/             ← guide pages
+  ├── server/               ← NestJS GraphQL API   (Part 2)
+  │   └── src/
+  │       ├── auth/  common/  posts/  users/  loaders/  pubsub/
+  │       ├── app.module.ts
+  │       ├── main.ts
+  │       └── schema.gql    ← generated automatically
+  └── client/               ← React + Apollo app   (Part 3)
+      └── src/
+          ├── apollo.ts  auth/  components/  pages/  gql/
+          └── main.tsx
+</script>
+
+</article>
+</main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="assets/app.js" defer></script>
+</body>
+</html>

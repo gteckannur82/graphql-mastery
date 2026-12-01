@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>22. Cheatsheet, Troubleshooting &amp; Next Steps · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="22-mastery">
+<main><article>
+
+<p class="eyebrow">Chapter 22</p>
+<h1>Cheatsheet, Troubleshooting &amp; Next Steps</h1>
+<p class="lead">Everything on one page: the APIs you'll reach for daily, fixes for the errors you'll actually hit, the final project map, and a path from "finished the guide" to mastery.</p>
+<div class="chapter-meta"><span>⏱ Reference</span><span>🔖 Bookmark this page</span></div>
+
+<h2>NestJS GraphQL cheatsheet</h2>
+<table>
+  <thead><tr><th>Decorator / helper</th><th>Use</th><th>Example</th></tr></thead>
+  <tbody>
+    <tr><td><code>@ObjectType()</code></td><td>Output type</td><td><code>@ObjectType() class Post {}</code></td></tr>
+    <tr><td><code>@InputType()</code></td><td>Mutation input</td><td><code>@InputType() class CreatePostInput {}</code></td></tr>
+    <tr><td><code>@ArgsType()</code></td><td>Flattened query args</td><td><code>@Args() args: PostsArgs</code></td></tr>
+    <tr><td><code>@Field(() =&gt; Int, {'{'} nullable {'}'})</code></td><td>Expose a property</td><td><code>@Field(() =&gt; [Post])</code></td></tr>
+    <tr><td><code>@HideField()</code></td><td>Explicitly hide</td><td>Passwords with the CLI plugin</td></tr>
+    <tr><td><code>registerEnumType(E, {'{'} name {'}'})</code></td><td>Expose a TS enum</td><td><code>PostStatus</code></td></tr>
+    <tr><td><code>@InterfaceType()</code> / <code>createUnionType()</code></td><td>Polymorphism</td><td><code>Node</code>, <code>SearchResult</code></td></tr>
+    <tr><td><code>@Resolver(() =&gt; T)</code></td><td>Resolver class for type T</td><td><code>@Resolver(() =&gt; Post)</code></td></tr>
+    <tr><td><code>@Query</code> / <code>@Mutation</code> / <code>@Subscription</code></td><td>Root fields</td><td><code>@Query(() =&gt; [Post], {'{'} name: 'posts' {'}'})</code></td></tr>
+    <tr><td><code>@ResolveField()</code> + <code>@Parent()</code></td><td>Computed / relation field</td><td><code>author(@Parent() post)</code></td></tr>
+    <tr><td><code>@Args('id', {'{'} type: () =&gt; ID {'}'})</code></td><td>One argument</td><td>IDs, scalars</td></tr>
+    <tr><td><code>@Context()</code> / <code>@Info()</code></td><td>Request context / AST</td><td><code>{'{'} loaders, req {'}'}</code></td></tr>
+    <tr><td><code>GqlExecutionContext.create(ctx)</code></td><td>Inside guards, interceptors, decorators</td><td><code>.getContext().req</code></td></tr>
+    <tr><td><code>PartialType / PickType / OmitType / IntersectionType</code></td><td>Derive types (from <code>@nestjs/graphql</code>)</td><td><code>UpdatePostInput</code></td></tr>
+  </tbody>
+</table>
+
+<h2>Apollo Client 4 cheatsheet</h2>
+<script type="text/x-code" data-lang="tsx" data-file="Everyday Apollo Client">
+  import { ApolloClient, ApolloLink, HttpLink, InMemoryCache, NetworkStatus } from '@apollo/client';
+  import { useApolloClient, useMutation, useQuery, useSubscription } from '@apollo/client/react';
+
+  // read
+  const { data, loading, error, refetch, fetchMore, networkStatus } = useQuery(DOC, {
+    variables: { id },
+    fetchPolicy: 'cache-and-network', // cache-first | network-only | no-cache | cache-only
+    skip: !id,
+    pollInterval: 0,
+    errorPolicy: 'none',              // 'all' keeps partial data
+  });
+
+  // write
+  const [mutate, { loading: saving }] = useMutation(DOC, {
+    refetchQueries: ['GetPosts'],
+    update(cache, { data }) { /* cache.modify / cache.evict */ },
+  });
+  await mutate({ variables, optimisticResponse: { … } });
+
+  // real-time
+  useSubscription(SUB, { variables, onData: ({ data }) => { … } });
+
+  // imperative
+  const client = useApolloClient();
+  client.cache.evict({ id: client.cache.identify({ __typename: 'Post', id }) });
+  client.cache.evict({ id: 'ROOT_QUERY', fieldName: 'posts' });
+  client.cache.gc();
+  await client.resetStore();  // clear + refetch active queries
+  await client.clearStore();  // clear only
+  await client.refetchQueries({ include: ['GetPosts'] });
+</script>
+
+<h2>GraphQL syntax cheatsheet</h2>
+<script type="text/x-code" data-lang="graphql" data-file="Everything in one operation">
+  query Dashboard($take: Int = 5, $withDrafts: Boolean!) {
+    me { ...UserBits }
+    latest: posts(take: $take, status: PUBLISHED) { items { id title } }
+    drafts: posts(status: DRAFT) @include(if: $withDrafts) { totalCount }
+    search(term: "graph") {
+      __typename
+      ... on Post { title }
+      ... on User { name }
+    }
+  }
+
+  fragment UserBits on User { id name role }
+</script>
+
+<h2>Troubleshooting</h2>
+<table>
+  <thead><tr><th>Error / symptom</th><th>Cause</th><th>Fix</th></tr></thead>
+  <tbody>
+    <tr><td><em>Undefined type error. Make sure you are providing an explicit type for "x"</em></td><td>Nest can't infer the type (arrays, unions, <code>any</code>, nullable unions like <code>string | null</code>)</td><td>Add <code>@Field(() =&gt; Type)</code> / <code>{'{'} type: () =&gt; Type {'}'}</code></td></tr>
+    <tr><td><em>Cannot determine a GraphQL output type for "posts"</em></td><td>Returning a class without <code>@ObjectType</code>, or a circular import resolved to <code>undefined</code></td><td>Decorate the class; always use the arrow form <code>() =&gt; Post</code></td></tr>
+    <tr><td><em>Schema must contain uniquely named types</em></td><td>Two classes or enums registered with the same name</td><td>Rename one, or pass <code>{'{'} name: '…' {'}'}</code></td></tr>
+    <tr><td><em>Nest can't resolve dependencies of the XResolver (?)</em></td><td>A provider's module isn't imported or the provider isn't exported</td><td>Add it to <code>exports</code> of its module and to <code>imports</code> of yours</td></tr>
+    <tr><td><em>A circular dependency between modules</em></td><td>A imports B and B imports A</td><td>Move the connecting resolver to one side (like <code>UserPostsResolver</code>), or use <code>forwardRef</code></td></tr>
+    <tr><td>TS1272: <em>A type referenced in a decorated signature must be imported with 'import type'</em></td><td>An interface used as a decorated parameter type</td><td><code>import type {'{'} GqlContext {'}'} from …</code></td></tr>
+    <tr><td>Input field is <code>undefined</code> in the resolver</td><td><code>whitelist: true</code> stripped a property with no validator</td><td>Add <code>@IsOptional()</code> / <code>@IsString()</code>…</td></tr>
+    <tr><td><em>This operation has been blocked as a potential CSRF</em></td><td>Request without <code>Content-Type: application/json</code></td><td>Send JSON, or the <code>apollo-require-preflight</code> header</td></tr>
+    <tr><td>Browser: <em>blocked by CORS policy</em></td><td>Origin not allowed</td><td>Check <code>app.enableCors({'{'} origin {'}'})</code> / <code>CORS_ORIGIN</code></td></tr>
+    <tr><td><code>SQLITE_CONSTRAINT: NOT NULL</code> on startup</td><td><code>synchronize</code> added a required column to a table with rows</td><td>Dev: delete <code>db.sqlite</code>. Prod: write a migration with a default.</td></tr>
+    <tr><td>UI doesn't update after a mutation</td><td>Mutation result lacks <code>id</code>, or it adds/removes list items</td><td>Return <code>id</code> + changed fields; for lists use <code>refetchQueries</code>, <code>cache.modify</code> or <code>evict</code></td></tr>
+    <tr><td>Duplicated items after "Load more"</td><td>Merge function appends instead of writing by position, or <code>skip</code> is in <code>keyArgs</code></td><td>See Chapter 18's <code>merge</code></td></tr>
+    <tr><td>Subscription never fires</td><td>Payload key ≠ field name, wrong WS URL, or proxy drops upgrades</td><td>Publish <code>{'{'} postAdded: post {'}'}</code>; check DevTools → WS; configure the proxy</td></tr>
+    <tr><td><em>No more mocked responses</em> (tests)</td><td>Mock variables don't match exactly</td><td>Copy the real variables; include <code>__typename</code> in results</td></tr>
+    <tr><td><code>better-sqlite3</code> install fails</td><td>No prebuilt binary for your Node version</td><td>Use Node 20/22 LTS, or Postgres via Docker</td></tr>
+    <tr><td><em>Could not locate the bindings file</em> (better-sqlite3)</td><td>npm blocked its install script</td><td><code>npm install-scripts approve better-sqlite3</code> then <code>npm rebuild better-sqlite3</code></td></tr>
+    <tr><td><code>ERR_MODULE_NOT_FOUND</code> … <em>Did you mean to import "./posts.service.js"?</em></td><td>NestJS 12 is ESM: relative imports need the <code>.js</code> ending</td><td>Write <code>from './posts.service.js'</code></td></tr>
+    <tr><td><em>Cannot access 'User' before initialization</em></td><td>Circular entity imports under ESM + decorator metadata</td><td>Type relations as <code>Relation&lt;User&gt;</code> / <code>Relation&lt;Post[]&gt;</code> (Chapter 8)</td></tr>
+    <tr><td><code>__dirname is not defined</code></td><td>ES modules don't have it</td><td>Use <code>import.meta.dirname</code></td></tr>
+    <tr><td>Tests: <em>Nest can't resolve dependencies of the GqlAuthGuard (?)</em></td><td>The testing module still creates guards</td><td><code>.overrideGuard(GqlAuthGuard).useValue({ canActivate: () =&gt; true })</code></td></tr>
+    <tr><td>Tests only: <em>Cannot determine a GraphQL input type</em> for a custom scalar</td><td>Vitest loaded a second copy of <code>graphql</code> (ESM build)</td><td>Alias <code>graphql</code> to <code>graphql/index.js</code> in the Vitest configs (Chapter 19)</td></tr>
+    <tr><td><code>__typename</code> errors in <code>optimisticResponse</code> after codegen</td><td>Generated types now include <code>__typename</code></td><td>Add <code>__typename: 'Mutation'</code> at the root and on each object</td></tr>
+  </tbody>
+</table>
+
+<h2>The final project map</h2>
+<script type="text/x-code" data-lang="text" data-file="learn_graphql/">
+  server/src/
+  ├── main.ts                         CORS, ValidationPipe, listen
+  ├── app.module.ts                   Config, TypeORM, GraphQL (async), Throttler, modules
+  ├── data-source.ts                  TypeORM CLI (migrations)
+  ├── schema.gql                      generated SDL (dev)
+  ├── auth/        auth.module · auth.service · auth.resolver · jwt-payload · dto/
+  ├── users/       user.entity · role.enum · users.service · users.resolver · users.module
+  ├── posts/       post.entity · post-status.enum · posts.service · posts.resolver
+  │                user-posts.resolver · posts.module · dto/ (inputs, args, paginated)
+  ├── search/      search-result.union · search.resolver · search.module
+  ├── loaders/     loaders.ts (DataLoader factory)
+  ├── pubsub/      pubsub.module.ts
+  ├── seed/        seed.service.ts
+  ├── migrations/  (generated)
+  └── common/      gql-context · format-gql-error · node.interface
+                   decorators/ guards/ scalars/ middleware/ plugins/ pagination/ utils/
+
+  client/src/
+  ├── main.tsx · App.tsx · apollo.ts · index.css
+  ├── auth/        token.ts · AuthContext.tsx · RequireAuth.tsx
+  ├── graphql/     posts.ts · auth.ts          (operations & fragments)
+  ├── gql/         generated by codegen
+  ├── components/  PostList · PostCard · NewPostForm · NewPostsBanner
+  ├── pages/       HomePage · LoginPage · RegisterPage · MyPostsPage · PostPage
+  └── lib/         errors.ts · useDebounced.ts
+</script>
+
+<h2>From here to mastery: project ideas</h2>
+<p>Each project forces you to apply the concepts in a new shape. Do them in order:</p>
+<ol class="steps">
+  <li><strong>Comments.</strong> <code>Comment</code> entity (many-to-one to both Post and User), <code>addComment</code> mutation, <code>Post.comments</code> with a DataLoader, a <code>commentAdded(postId)</code> subscription with a filter, and a live comment thread in React using <code>cache.modify</code>.</li>
+  <li><strong>Likes &amp; counts.</strong> Many-to-many <code>likes</code>, <code>Post.likeCount</code> and <code>Post.likedByMe</code> (context-dependent field!), and an optimistic like button.</li>
+  <li><strong>Tags &amp; filters.</strong> Many-to-many tags, a <code>posts(tags: [String!])</code> filter, and Relay cursor pagination for a "tag feed" using <code>relayStylePagination</code>.</li>
+  <li><strong>Image uploads.</strong> Upload directly to S3/R2 with a pre-signed URL from a <code>createUploadUrl</code> mutation (the recommended pattern instead of multipart GraphQL uploads).</li>
+  <li><strong>Notifications.</strong> A per-user notification inbox fed by subscriptions, with Redis PubSub so it works across two server instances.</li>
+  <li><strong>Federation.</strong> Split users and posts into two services and compose them with Apollo Federation (<code>@nestjs/graphql</code> supports <code>ApolloFederationDriver</code>). This is how large companies scale GraphQL across teams.</li>
+</ol>
+
+<h2>Interview-style questions</h2>
+<details class="quiz"><summary><span class="tag">Q</span> Explain the N+1 problem and two ways to solve it.</summary>
+<p>A list resolver returns N items, and a field resolver on each item makes its own query: 1 + N queries. Fix it with DataLoader (batch + per-request cache), or with joins/eager loading when the field is always requested. DataLoader is the usual GraphQL answer because it only does work for fields that were actually requested.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Q</span> How does GraphQL handle versioning?</summary>
+<p>Usually it doesn't use versions. You evolve one schema additively: add fields, mark old ones <code>@deprecated</code>, monitor usage, and remove them when no client uses them.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Q</span> Why might a GraphQL response be HTTP 200 and still contain errors?</summary>
+<p>GraphQL supports partial results: some fields resolve and others fail. Errors go in the <code>errors</code> array alongside <code>data</code>. Transport-level failures (bad JSON, auth middleware) may still use 4xx/5xx.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Q</span> How do you secure a public GraphQL API against expensive queries?</summary>
+<p>Depth limits, complexity/cost analysis, maximum page sizes, rate limiting, timeouts, and ideally persisted-query allowlists for first-party clients.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Q</span> What does Apollo Client's normalized cache key on, and how can you customize it?</summary>
+<p><code>__typename</code> + <code>id</code> (or <code>_id</code>) by default. Customize with <code>typePolicies: {'{'} Product: {'{'} keyFields: ['sku'] {'}'} {'}'}</code>.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Q</span> Code-first vs schema-first: trade-offs?</summary>
+<p>Code-first keeps types and schema in sync automatically and suits TypeScript teams. Schema-first makes the contract explicit and language-agnostic, which suits design-first and polyglot teams, but needs codegen to keep resolvers typed.</p>
+</details>
+
+<h2>Glossary</h2>
+<table>
+  <tbody>
+    <tr><td><strong>AST</strong></td><td>Abstract syntax tree: the parsed form of a query</td></tr>
+    <tr><td><strong>APQ</strong></td><td>Automatic Persisted Queries: send a hash instead of the full query</td></tr>
+    <tr><td><strong>Connection</strong></td><td>Relay's cursor pagination shape: edges, nodes, pageInfo</td></tr>
+    <tr><td><strong>Context</strong></td><td>Per-request object shared by all resolvers (user, loaders)</td></tr>
+    <tr><td><strong>DataLoader</strong></td><td>Batching + caching utility for resolvers</td></tr>
+    <tr><td><strong>Federation</strong></td><td>Composing one graph from many services</td></tr>
+    <tr><td><strong>Fragment</strong></td><td>Reusable selection set</td></tr>
+    <tr><td><strong>Normalization</strong></td><td>Storing each object once, by key, in the client cache</td></tr>
+    <tr><td><strong>Resolver</strong></td><td>Function producing a field's value</td></tr>
+    <tr><td><strong>SDL</strong></td><td>Schema Definition Language</td></tr>
+    <tr><td><strong>Selection set</strong></td><td>The fields requested inside <code>{'{ }'}</code></td></tr>
+    <tr><td><strong>TypedDocumentNode</strong></td><td>A query document carrying its TS result/variables types</td></tr>
+  </tbody>
+</table>
+
+<h2>Official resources</h2>
+<ul>
+  <li><a href="https://graphql.org/learn/" target="_blank" rel="noopener">graphql.org/learn</a>: the language, from the source</li>
+  <li><a href="https://spec.graphql.org/" target="_blank" rel="noopener">spec.graphql.org</a>: the specification (surprisingly readable)</li>
+  <li><a href="https://docs.nestjs.com/graphql/quick-start" target="_blank" rel="noopener">NestJS GraphQL docs</a></li>
+  <li><a href="https://www.apollographql.com/docs/react" target="_blank" rel="noopener">Apollo Client docs</a> and <a href="https://www.apollographql.com/docs/apollo-server" target="_blank" rel="noopener">Apollo Server docs</a></li>
+  <li><a href="https://the-guild.dev/graphql/codegen" target="_blank" rel="noopener">GraphQL Code Generator</a></li>
+  <li><a href="https://github.com/graphql/dataloader" target="_blank" rel="noopener">DataLoader</a> and <a href="https://github.com/enisdenjo/graphql-ws" target="_blank" rel="noopener">graphql-ws</a></li>
+  <li><a href="https://relay.dev/graphql/connections.htm" target="_blank" rel="noopener">Relay Cursor Connections spec</a></li>
+</ul>
+
+<div class="callout tip">
+  <strong class="title">You made it 🎉</strong>
+  <p>You've built a typed, authenticated, paginated, real-time GraphQL app from an empty folder. The fastest way to mastery now is to build project #1 above <em>without</em> looking back at the chapters, and only check them when you're stuck.</p>
+</div>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

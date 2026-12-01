@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>6. Mutations, Inputs &amp; Validation · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="06-mutations-validation">
+<main><article>
+
+<p class="eyebrow">Chapter 6</p>
+<h1>Mutations, Inputs &amp; Validation</h1>
+<p class="lead">Let clients create, update and delete posts. You'll define input types, reuse them with mapped types, and validate every incoming value with <code>class-validator</code>.</p>
+<div class="chapter-meta"><span>⏱ 35 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li><code>@InputType</code> and <code>@Mutation</code></li>
+    <li>Mapped types: <code>PartialType</code>, <code>PickType</code>, <code>OmitType</code></li>
+    <li>Global validation with <code>ValidationPipe</code> and <code>class-validator</code></li>
+    <li>Mutation design conventions</li>
+  </ul>
+</div>
+
+<h2>1. Install the validation libraries</h2>
+<script type="text/x-code" data-lang="bash">
+  npm i class-validator class-transformer
+</script>
+
+<h2>2. Turn on validation globally</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/main.ts">
+  import { ValidationPipe } from '@nestjs/common';
+  import { NestFactory } from '@nestjs/core';
+  import { AppModule } from './app.module.js';
+
+  async function bootstrap() {
+    const app = await NestFactory.create(AppModule);
+
+    app.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true, // strip properties that have no validation decorator
+      }),
+    );
+
+    await app.listen(process.env.PORT ?? 3000);
+    console.log(`🚀 GraphQL ready at http://localhost:${process.env.PORT ?? 3000}/graphql`);
+  }
+  await bootstrap();
+</script>
+<div class="callout warn">
+  <strong class="title">The <code>whitelist</code> gotcha</strong>
+  <p>With <code>whitelist: true</code>, any input property <strong>without at least one class-validator decorator</strong> is silently removed. Rule: every <code>@Field()</code> in an input or args class also gets a validator such as <code>@IsString()</code> or <code>@IsOptional()</code>.</p>
+</div>
+
+<h2>3. Define input types</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/dto/create-post.input.ts">
+  import { Field, InputType } from '@nestjs/graphql';
+  import { IsEnum, IsOptional, IsString, IsUrl, Length, MinLength } from 'class-validator';
+  import { PostStatus } from '../post-status.enum.js';
+
+  @InputType({ description: 'Data needed to create a post' })
+  export class CreatePostInput {
+    @Field()
+    @IsString()
+    @Length(3, 120)
+    title: string;
+
+    @Field()
+    @IsString()
+    @MinLength(10)
+    content: string;
+
+    @Field(() => PostStatus, { nullable: true, description: 'Defaults to DRAFT' })
+    @IsOptional()
+    @IsEnum(PostStatus)
+    status?: PostStatus;
+
+    @Field({ nullable: true })
+    @IsOptional()
+    @IsUrl()
+    coverUrl?: string;
+  }
+</script>
+<p>For updates, every field should be optional. Don't copy-paste. Use a <strong>mapped type</strong>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/dto/update-post.input.ts">
+  import { InputType, PartialType } from '@nestjs/graphql';
+  import { CreatePostInput } from './create-post.input.js';
+
+  // Same fields as CreatePostInput, all optional, validators kept
+  @InputType()
+  export class UpdatePostInput extends PartialType(CreatePostInput) {}
+</script>
+<div class="callout note">
+  <strong class="title">Import mapped types from <code>@nestjs/graphql</code></strong>
+  <p>There are versions of <code>PartialType</code> in <code>@nestjs/swagger</code> and <code>@nestjs/mapped-types</code> too. Only the one from <code>@nestjs/graphql</code> copies the GraphQL <code>@Field</code> metadata.</p>
+</div>
+<table>
+  <thead><tr><th>Helper</th><th>Result</th></tr></thead>
+  <tbody>
+    <tr><td><code>PartialType(A)</code></td><td>All fields of A, optional</td></tr>
+    <tr><td><code>PickType(A, ['title'] as const)</code></td><td>Only the listed fields</td></tr>
+    <tr><td><code>OmitType(A, ['status'] as const)</code></td><td>All except the listed fields</td></tr>
+    <tr><td><code>IntersectionType(A, B)</code></td><td>Fields of both</td></tr>
+  </tbody>
+</table>
+
+<h2>4. A tiny helper for partial updates</h2>
+<p>When updating, ignore fields the client didn't send:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/common/utils/defined-only.ts">
+  /** Returns a copy of `obj` without keys whose value is `undefined`. */
+  export function definedOnly<T extends object>(obj: T): Partial<T> {
+    return Object.fromEntries(
+      Object.entries(obj).filter(([, value]) => value !== undefined),
+    ) as Partial<T>;
+  }
+</script>
+
+<h2>5. Service methods</h2>
+<p>Add these methods to <code>PostsService</code> (keep the existing array, <code>findAll</code> and <code>findOne</code>):</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.service.ts">
+  import { Injectable, NotFoundException } from '@nestjs/common';
+  import { randomUUID } from 'crypto';
+  import { definedOnly } from '../common/utils/defined-only.js';
+  import { CreatePostInput } from './dto/create-post.input.js';
+  import { UpdatePostInput } from './dto/update-post.input.js';
+  import { Post } from './post.entity.js';
+  import { PostStatus } from './post-status.enum.js';
+
+  @Injectable()
+  export class PostsService {
+    private posts: Post[] = [
+      /* …keep the three sample posts from Chapter 5… */
+    ];
+
+    findAll(status?: PostStatus): Post[] {
+      return status ? this.posts.filter((p) => p.status === status) : this.posts;
+    }
+
+    findOne(id: string): Post | undefined {
+      return this.posts.find((p) => p.id === id);
+    }
+
+    create(input: CreatePostInput): Post {
+      const post: Post = {
+        id: randomUUID(),
+        title: input.title,
+        content: input.content,
+        coverUrl: input.coverUrl,
+        status: input.status ?? PostStatus.DRAFT,
+        views: 0,
+        createdAt: new Date(),
+      };
+      this.posts.push(post);
+      return post;
+    }
+
+    update(id: string, input: UpdatePostInput): Post {
+      const post = this.findOne(id);
+      if (!post) throw new NotFoundException(`Post ${id} not found`);
+      Object.assign(post, definedOnly(input));
+      return post;
+    }
+
+    remove(id: string): boolean {
+      const before = this.posts.length;
+      this.posts = this.posts.filter((p) => p.id !== id);
+      return this.posts.length < before;
+    }
+  }
+</script>
+
+<h2>6. Mutations in the resolver</h2>
+<p>Add the imports and the three methods to <code>PostsResolver</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts (additions)">
+  import { Args, ID, Int, Mutation, Parent, Query, ResolveField, Resolver } from '@nestjs/graphql';
+  import { CreatePostInput } from './dto/create-post.input.js';
+  import { UpdatePostInput } from './dto/update-post.input.js';
+  // …existing imports
+
+  // inside the PostsResolver class:
+
+    @Mutation(() => Post, { description: 'Create a new post' })
+    createPost(@Args('input') input: CreatePostInput): Post {
+      return this.postsService.create(input);
+    }
+
+    @Mutation(() => Post)
+    updatePost(
+      @Args('id', { type: () => ID }) id: string,
+      @Args('input') input: UpdatePostInput,
+    ): Post {
+      return this.postsService.update(id, input);
+    }
+
+    @Mutation(() => Boolean, { description: 'Returns true if a post was deleted' })
+    deletePost(@Args('id', { type: () => ID }) id: string): boolean {
+      return this.postsService.remove(id);
+    }
+</script>
+<p>Your schema gains:</p>
+<script type="text/x-code" data-lang="graphql" data-file="src/schema.gql (excerpt)">
+  input CreatePostInput {
+    content: String!
+    coverUrl: String
+    """Defaults to DRAFT"""
+    status: PostStatus
+    title: String!
+  }
+
+  input UpdatePostInput {
+    content: String
+    coverUrl: String
+    status: PostStatus
+    title: String
+  }
+
+  type Mutation {
+    createPost(input: CreatePostInput!): Post!
+    deletePost(id: ID!): Boolean!
+    updatePost(id: ID!, input: UpdatePostInput!): Post!
+  }
+</script>
+
+<h2>7. Try it</h2>
+<p>In Sandbox, paste the operation into the Operation panel and the JSON into the <strong>Variables</strong> panel:</p>
+<script type="text/x-code" data-lang="graphql" data-file="Operation">
+  mutation CreatePost($input: CreatePostInput!) {
+    createPost(input: $input) {
+      id
+      title
+      status
+      createdAt
+    }
+  }
+</script>
+<script type="text/x-code" data-lang="json" data-file="Variables">
+  {
+    "input": {
+      "title": "My first mutation",
+      "content": "Writing data with GraphQL is easy."
+    }
+  }
+</script>
+<p>Copy the returned <code>id</code> and publish the post:</p>
+<script type="text/x-code" data-lang="graphql">
+  mutation Publish($id: ID!) {
+    updatePost(id: $id, input: { status: PUBLISHED }) {
+      id
+      status
+      title   # unchanged: we only sent status
+    }
+  }
+</script>
+
+<h3>Now break it on purpose</h3>
+<script type="text/x-code" data-lang="json" data-file="Variables">
+  { "input": { "title": "Hi", "content": "short", "coverUrl": "not-a-url" } }
+</script>
+<p>The resolver never runs. You get an error roughly like this:</p>
+<script type="text/x-code" data-lang="json" data-file="Response (shape may vary slightly)">
+  {
+    "errors": [
+      {
+        "message": "Bad Request Exception",
+        "extensions": {
+          "code": "BAD_REQUEST",
+          "originalError": {
+            "message": [
+              "title must be longer than or equal to 3 characters",
+              "content must be longer than or equal to 10 characters",
+              "coverUrl must be a URL address"
+            ],
+            "error": "Bad Request",
+            "statusCode": 400
+          }
+        }
+      }
+    ],
+    "data": null
+  }
+</script>
+<p>Two layers protect you: <strong>GraphQL validation</strong> (wrong types, unknown fields, missing required fields) and <strong>class-validator</strong> (business rules: lengths, formats, ranges). Chapter 10 makes these errors cleaner for clients.</p>
+
+<h2>8. Mutation design conventions</h2>
+<ul>
+  <li><strong>Name mutations verb-first:</strong> <code>createPost</code>, <code>publishPost</code>, <code>addComment</code>.</li>
+  <li><strong>Use one <code>input</code> argument</strong> for anything with several fields. It's easier to evolve and works nicely with variables.</li>
+  <li><strong>Return the changed object</strong>, not just <code>true</code>. The client cache then updates automatically (Chapter 14).</li>
+  <li><strong>Prefer specific mutations</strong> (<code>publishPost(id)</code>) over generic ones when the action carries business meaning.</li>
+</ul>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add <code>publishPost(id: ID!): Post!</code></summary>
+<script type="text/x-code" data-lang="ts" data-file="posts.resolver.ts">
+  @Mutation(() => Post)
+  publishPost(@Args('id', { type: () => ID }) id: string): Post {
+    return this.postsService.update(id, { status: PostStatus.PUBLISHED });
+  }
+</script>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add <code>incrementViews(id: ID!): Post!</code> and validate that a <code>by: Int</code> argument is between 1 and 10</summary>
+<p>For a single scalar argument you can't use class-validator decorators directly, so validate in the service or wrap it in an <code>@ArgsType</code> class (Chapter 10).</p>
+<script type="text/x-code" data-lang="ts" data-file="posts.resolver.ts">
+  @Mutation(() => Post)
+  incrementViews(
+    @Args('id', { type: () => ID }) id: string,
+    @Args('by', { type: () => Int, defaultValue: 1 }) by: number,
+  ): Post {
+    if (by < 1 || by > 10) throw new BadRequestException('by must be 1–10');
+    const post = this.postsService.findOne(id);
+    if (!post) throw new NotFoundException(`Post ${id} not found`);
+    post.views += by;
+    return post;
+  }
+  // (import BadRequestException, NotFoundException from '@nestjs/common')
+</script>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why can't you use the <code>Post</code> object type as a mutation argument?</summary>
+<p>Arguments must be input types (or scalars/enums). Object types can only be outputs. That's why <code>CreatePostInput</code> exists.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> A field arrives as <code>undefined</code> in your resolver even though the client sent it. Most likely cause?</summary>
+<p>It has no class-validator decorator, so <code>whitelist: true</code> stripped it. Add <code>@IsOptional()</code> or another validator.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,21 @@
+:root { font-family: system-ui, sans-serif; color: #1d1b1a; background: #faf9f7; line-height: 1.5; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+.container { max-width: 760px; margin: 0 auto; padding: 24px 16px 80px; }
+nav.top { display: flex; gap: 16px; align-items: center; padding: 12px 16px; border-bottom: 1px solid #e6e2dd; background: #fff; }
+nav.top .spacer { flex: 1; }
+a { color: #b0047a; }
+.card { background: #fff; border: 1px solid #e6e2dd; border-radius: 10px; padding: 16px 18px; margin: 12px 0; }
+.card h3 { margin: 0 0 4px; }
+.muted { color: #807a75; font-size: 14px; }
+.badge { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: #f1ecf2; }
+.badge.PUBLISHED { background: #e7f6f0; color: #0f7b5f; }
+.badge.DRAFT { background: #fdf3e2; color: #9a5a00; }
+form.stack { display: grid; gap: 10px; }
+input, textarea, select, button { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid #d8d3cd; }
+button { background: #d6048f; color: #fff; border-color: #d6048f; cursor: pointer; }
+button.secondary { background: #fff; color: #1d1b1a; border-color: #d8d3cd; }
+button:disabled { opacity: .6; cursor: default; }
+.error { color: #b3261e; white-space: pre-line; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.banner { position: sticky; top: 8px; background: #1d1b1a; color: #fff; padding: 10px 14px; border-radius: 10px; display: flex; gap: 12px; align-items: center; }

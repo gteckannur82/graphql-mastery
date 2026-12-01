@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>13. React + Apollo Client Setup · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="13-react-apollo-setup">
+<main><article>
+
+<p class="eyebrow">Chapter 13</p>
+<h1>React + Apollo Client Setup</h1>
+<p class="lead">Create the React app with Vite, connect it to your NestJS API with Apollo Client, and render your first query. You'll also learn what Apollo's normalized cache is, which matters for everything after this chapter.</p>
+<div class="chapter-meta"><span>⏱ 30 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>How to scaffold React + TypeScript with Vite</li>
+    <li>How to enable CORS on the NestJS server</li>
+    <li>How to create an <code>ApolloClient</code> with <code>HttpLink</code> and <code>InMemoryCache</code></li>
+    <li>How <code>useQuery</code> handles loading, error and data</li>
+    <li>How the normalized cache stores your data</li>
+  </ul>
+</div>
+
+<h2>1. Create the app</h2>
+<p>From the <code>learn_graphql</code> folder (next to <code>server/</code>):</p>
+<script type="text/x-code" data-lang="bash">
+  npm create vite@latest client -- --template react-ts
+  cd client
+  npm install
+  npm i @apollo/client graphql rxjs
+</script>
+<p>If Vite asks extra questions (e.g. whether to install and start now), the defaults are fine. <code>rxjs</code> is a peer dependency of Apollo Client 4.</p>
+<p>Run it and keep it running in its own terminal:</p>
+<script type="text/x-code" data-lang="bash">
+  npm run dev
+</script>
+<p>The app is at <a href="http://localhost:5173" target="_blank" rel="noopener">http://localhost:5173</a>. You now have two terminals: <code>server</code> on port 3000 and <code>client</code> on 5173.</p>
+
+<h2>2. Allow the browser to call the API (CORS)</h2>
+<p>The browser blocks requests from <code>localhost:5173</code> to <code>localhost:3000</code> unless the server allows that origin. In <code>server/src/main.ts</code>, add <code>enableCors</code> right after creating the app:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/src/main.ts">
+  import { ValidationPipe } from '@nestjs/common';
+  import { NestFactory } from '@nestjs/core';
+  import { AppModule } from './app.module';
+
+  async function bootstrap() {
+    const app = await NestFactory.create(AppModule);
+
+    app.enableCors({
+      origin: (process.env.CORS_ORIGIN ?? 'http://localhost:5173').split(','),
+      credentials: true,
+    });
+
+    app.useGlobalPipes(new ValidationPipe({ whitelist: true }));
+
+    await app.listen(process.env.PORT ?? 3000);
+    console.log(`🚀 GraphQL ready at http://localhost:${process.env.PORT ?? 3000}/graphql`);
+  }
+  await bootstrap();
+</script>
+
+<h2>3. Create the Apollo Client</h2>
+<script type="text/x-code" data-lang="ts" data-file="client/src/apollo.ts">
+  import { ApolloClient, HttpLink, InMemoryCache } from '@apollo/client';
+
+  export const GRAPHQL_HTTP_URL: string =
+    import.meta.env.VITE_GRAPHQL_URL ?? 'http://localhost:3000/graphql';
+
+  export const client = new ApolloClient({
+    link: new HttpLink({ uri: GRAPHQL_HTTP_URL }),
+    cache: new InMemoryCache(),
+  });
+</script>
+<p>Apollo Client is built from two parts:</p>
+<ul>
+  <li><strong>Links</strong> form a pipeline every operation passes through on its way to the server. <code>HttpLink</code> is the last link: it sends the HTTP request. You'll add an auth link in front of it in the next chapter.</li>
+  <li><strong>The cache</strong> stores results so components can read them instantly and stay in sync.</li>
+</ul>
+
+<h2>4. Provide the client to React</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/main.tsx">
+  import { StrictMode } from 'react';
+  import { createRoot } from 'react-dom/client';
+  import { ApolloProvider } from '@apollo/client/react';
+  import { client } from './apollo';
+  import App from './App';
+  import './index.css';
+
+  createRoot(document.getElementById('root')!).render(
+    <StrictMode>
+      <ApolloProvider client={client}>
+        <App />
+      </ApolloProvider>
+    </StrictMode>,
+  );
+</script>
+<div class="callout note">
+  <strong class="title">Apollo Client 4 import paths</strong>
+  <p>In v4, React-specific APIs (<code>ApolloProvider</code>, <code>useQuery</code>, <code>useMutation</code>, <code>useSubscription</code>, <code>useApolloClient</code>) are imported from <code>@apollo/client/react</code>. Core APIs (<code>ApolloClient</code>, <code>InMemoryCache</code>, <code>HttpLink</code>, <code>ApolloLink</code>, <code>gql</code>) come from <code>@apollo/client</code>. Older v3 tutorials import everything from <code>@apollo/client</code>.</p>
+</div>
+
+<h2>5. Some quick styles</h2>
+<p>Replace <code>client/src/index.css</code> so the app looks decent while you learn (delete <code>App.css</code>):</p>
+<script type="text/x-code" data-lang="css" data-file="client/src/index.css">
+  :root { font-family: system-ui, sans-serif; color: #1d1b1a; background: #faf9f7; line-height: 1.5; }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  .container { max-width: 760px; margin: 0 auto; padding: 24px 16px 80px; }
+  nav.top { display: flex; gap: 16px; align-items: center; padding: 12px 16px; border-bottom: 1px solid #e6e2dd; background: #fff; }
+  nav.top .spacer { flex: 1; }
+  a { color: #b0047a; }
+  .card { background: #fff; border: 1px solid #e6e2dd; border-radius: 10px; padding: 16px 18px; margin: 12px 0; }
+  .card h3 { margin: 0 0 4px; }
+  .muted { color: #807a75; font-size: 14px; }
+  .badge { font-size: 12px; padding: 2px 8px; border-radius: 99px; background: #f1ecf2; }
+  .badge.PUBLISHED { background: #e7f6f0; color: #0f7b5f; }
+  .badge.DRAFT { background: #fdf3e2; color: #9a5a00; }
+  form.stack { display: grid; gap: 10px; }
+  input, textarea, select, button { font: inherit; padding: 8px 10px; border-radius: 8px; border: 1px solid #d8d3cd; }
+  button { background: #d6048f; color: #fff; border-color: #d6048f; cursor: pointer; }
+  button.secondary { background: #fff; color: #1d1b1a; border-color: #d8d3cd; }
+  button:disabled { opacity: .6; cursor: default; }
+  .error { color: #b3261e; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .banner { position: sticky; top: 8px; background: #1d1b1a; color: #fff; padding: 10px 14px; border-radius: 10px; display: flex; gap: 12px; align-items: center; }
+</script>
+
+<h2>6. Your first query</h2>
+<p>Replace <code>client/src/App.tsx</code>:</p>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/App.tsx">
+  import { gql } from '@apollo/client';
+  import { useQuery } from '@apollo/client/react';
+
+  // Hand-written result type for now. Chapter 17 generates these automatically.
+  type GetPostsData = {
+    posts: {
+      totalCount: number;
+      items: Array<{
+        id: string;
+        title: string;
+        excerpt: string;
+        createdAt: string; // DateTime arrives as an ISO string
+        author: { id: string; name: string };
+      }>;
+    };
+  };
+
+  const GET_POSTS = gql`
+    query GetPosts($take: Int!) {
+      posts(take: $take) {
+        totalCount
+        items {
+          id
+          title
+          excerpt(length: 100)
+          createdAt
+          author { id name }
+        }
+      }
+    }
+  `;
+
+  export default function App() {
+    const { data, loading, error } = useQuery<GetPostsData>(GET_POSTS, {
+      variables: { take: 10 },
+    });
+
+    if (loading) return <p className="container">Loading…</p>;
+    if (error) return <p className="container error">Error: {error.message}</p>;
+
+    return (
+      <main className="container">
+        <h1>DevNotes</h1>
+        <p className="muted">{data?.posts.totalCount} posts</p>
+        {data?.posts.items.map((post) => (
+          <article key={post.id} className="card">
+            <h3>{post.title}</h3>
+            <p className="muted">
+              by {post.author.name} · {new Date(post.createdAt).toLocaleDateString()}
+            </p>
+            <p>{post.excerpt}</p>
+          </article>
+        ))}
+      </main>
+    );
+  }
+</script>
+<p>Open <a href="http://localhost:5173" target="_blank" rel="noopener">localhost:5173</a>. You should see the seeded posts. 🎉 If you get an error instead, check:</p>
+<ul>
+  <li>Is the server running on port 3000?</li>
+  <li>Browser console shows a <strong>CORS</strong> error? Check <code>enableCors</code> and restart the server.</li>
+  <li>"Cannot query field…"? Your query doesn't match the schema. Compare it with <code>server/src/schema.gql</code>.</li>
+</ul>
+
+<h2>7. What <code>useQuery</code> does</h2>
+<ol>
+  <li>On first render it checks the cache. Nothing's there, so it returns <code>loading: true</code> and sends the request.</li>
+  <li>When the response arrives, it <strong>normalizes</strong> the data into the cache and re-renders with <code>data</code>.</li>
+  <li>If any other query or mutation later changes those cached objects, this component re-renders automatically.</li>
+</ol>
+
+<h2>8. The normalized cache, visualized</h2>
+<p>Apollo doesn't store responses as one big blob. It splits them into objects keyed by <code>__typename:id</code> and replaces nested objects with references:</p>
+<script type="text/x-code" data-lang="json" data-file="What InMemoryCache stores (simplified)">
+  {
+    "ROOT_QUERY": {
+      "posts({\"take\":10})": {
+        "totalCount": 25,
+        "items": [{ "__ref": "Post:9b1c…" }, { "__ref": "Post:44fa…" }]
+      }
+    },
+    "Post:9b1c…": {
+      "__typename": "Post", "id": "9b1c…", "title": "Caching in practice #25",
+      "author": { "__ref": "User:a7d2…" }
+    },
+    "User:a7d2…": { "__typename": "User", "id": "a7d2…", "name": "Ada Lovelace" }
+  }
+</script>
+<p>Ada appears once, no matter how many posts reference her. Rename her anywhere (say, via a mutation that returns <code>{ id name }</code>) and every component showing her name updates. This is why you should <strong>always query <code>id</code></strong> on objects: it's how the cache identifies them.</p>
+<div class="callout tip">
+  <strong class="title">Install Apollo Client DevTools</strong>
+  <p>The browser extension "Apollo Client Devtools" (Chrome/Firefox) adds an <em>Apollo</em> tab where you can browse the cache, see active queries, and run operations. Open it now and find your <code>Post:…</code> entries.</p>
+</div>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Show each post's reading time and the author's post count</summary>
+<p>Add <code>readingTimeMinutes</code> to the query and render it. If you did the <code>postCount</code> exercise in Chapter 8, add <code>author { postCount }</code> too, then check the server's SQL log: still only a few queries thanks to DataLoader.</p>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a <code>take</code> selector (5 / 10 / 20)</summary>
+<script type="text/x-code" data-lang="tsx" data-file="App.tsx (sketch)">
+  const [take, setTake] = useState(10);
+  const { data, loading, error } = useQuery<GetPostsData>(GET_POSTS, { variables: { take } });
+
+  <select value={take} onChange={(e) => setTake(Number(e.target.value))}>
+    <option>5</option><option>10</option><option>20</option>
+  </select>
+</script>
+<p>Switch back to a value you've used before: it renders instantly from the cache, with no request.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why does Apollo need <code>id</code> and <code>__typename</code>?</summary>
+<p>Together they form the cache key (<code>Post:42</code>) used to normalize and de-duplicate objects. Apollo adds <code>__typename</code> to your queries automatically. You must request <code>id</code> yourself.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> What's a "link" in Apollo Client?</summary>
+<p>A middleware step in the request pipeline. Links can add headers, log, retry, route subscriptions to WebSockets, and so on. The last link (<code>HttpLink</code>) sends the request.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

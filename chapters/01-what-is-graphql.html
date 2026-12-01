@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>1. What is GraphQL? · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="01-what-is-graphql">
+<main><article>
+
+<p class="eyebrow">Chapter 1</p>
+<h1>What is GraphQL?</h1>
+<p class="lead">GraphQL is a query language for your API and a runtime that answers those queries. The client describes exactly the data it needs, and the server returns exactly that: nothing more, nothing less.</p>
+<div class="chapter-meta"><span>⏱ 15 min</span><span>🧠 Concepts only, no setup yet</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>The problems GraphQL was designed to solve</li>
+    <li>The four building blocks: schema, types, operations, resolvers</li>
+    <li>How a GraphQL request travels from client to database and back</li>
+    <li>When GraphQL is a good fit, and when REST is simpler</li>
+  </ul>
+</div>
+
+<h2>The problem with "one endpoint per resource"</h2>
+<p>Imagine a blog page that shows a post, its author's name and avatar, and the three latest comments. With a typical REST API you might call:</p>
+<script type="text/x-code" data-lang="bash">
+  GET /api/posts/42            # returns 25 fields; you need 3
+  GET /api/users/7             # the author; returns 30 fields; you need 2
+  GET /api/posts/42/comments   # returns ALL comments; you need 3
+</script>
+<p>This shows the two classic REST pain points:</p>
+<ul>
+  <li><strong>Over-fetching:</strong> you download fields you never use (wasted bandwidth, slower on mobile).</li>
+  <li><strong>Under-fetching:</strong> one endpoint isn't enough, so you make several round trips, often one after another.</li>
+</ul>
+<p>Teams usually "fix" this by adding custom endpoints like <code>/api/posts/42/with-author-and-comments</code>. The API then grows around specific screens, and every UI change needs a backend change.</p>
+
+<h2>The GraphQL way: ask for what you need</h2>
+<p>With GraphQL there is <strong>one endpoint</strong> (usually <code>POST /graphql</code>). The client sends a query that describes the shape of the data it wants:</p>
+<script type="text/x-code" data-lang="graphql" data-file="Query">
+  query PostPage {
+    post(id: "42") {
+      title
+      author {
+        name
+        avatarUrl
+      }
+      comments(last: 3) {
+        text
+      }
+    }
+  }
+</script>
+<p>The response comes back as JSON in <strong>exactly the same shape</strong>:</p>
+<script type="text/x-code" data-lang="json" data-file="Response">
+  {
+    "data": {
+      "post": {
+        "title": "Why GraphQL?",
+        "author": { "name": "Ada", "avatarUrl": "https://…/ada.png" },
+        "comments": [
+          { "text": "Great post!" },
+          { "text": "Thanks for sharing" },
+          { "text": "Bookmarked." }
+        ]
+      }
+    }
+  }
+</script>
+<p>One request, no extra fields, no extra round trips. If the UI later needs the post's <code>createdAt</code>, the frontend adds one word to the query and the backend doesn't change.</p>
+
+<div class="callout tip">
+  <strong class="title">The mental model</strong>
+  <p>Think of your data as a <strong>graph</strong> of connected objects (posts → authors → their other posts → …). A GraphQL query is a path you trace through that graph, choosing which fields to pick up along the way.</p>
+</div>
+
+<h2>The four building blocks</h2>
+
+<h3>1. The schema: the contract</h3>
+<p>Every GraphQL API has a <strong>schema</strong> that describes all the data you can ask for. It's written in the Schema Definition Language (SDL):</p>
+<script type="text/x-code" data-lang="graphql" data-file="schema.graphql">
+  type User {
+    id: ID!
+    name: String!
+    avatarUrl: String
+    posts: [Post!]!
+  }
+
+  type Post {
+    id: ID!
+    title: String!
+    author: User!
+  }
+
+  type Query {
+    post(id: ID!): Post
+    posts: [Post!]!
+  }
+</script>
+<p>The schema is <strong>strongly typed</strong>. The server rejects queries that ask for fields that don't exist, and tools can autocomplete and type-check your queries against it.</p>
+
+<h3>2. Types</h3>
+<p><code>User</code> and <code>Post</code> are <em>object types</em>. Their fields have types like <code>String</code>, <code>ID</code> or other objects. <code>!</code> means "never null" and <code>[Post!]!</code> means "a non-null list of non-null posts". Chapter 2 covers this in detail.</p>
+
+<h3>3. Operations: query, mutation, subscription</h3>
+<table>
+  <thead><tr><th>Operation</th><th>Purpose</th><th>REST equivalent</th></tr></thead>
+  <tbody>
+    <tr><td><code>query</code></td><td>Read data</td><td><code>GET</code></td></tr>
+    <tr><td><code>mutation</code></td><td>Create, update or delete data</td><td><code>POST</code> / <code>PUT</code> / <code>PATCH</code> / <code>DELETE</code></td></tr>
+    <tr><td><code>subscription</code></td><td>Receive real-time events pushed by the server</td><td>WebSockets / SSE</td></tr>
+  </tbody>
+</table>
+
+<h3>4. Resolvers: the functions behind the fields</h3>
+<p>The schema says <em>what</em> can be asked. <strong>Resolvers</strong> say <em>how</em> to get it. A resolver is just a function that returns the value for one field:</p>
+<script type="text/x-code" data-lang="ts" data-file="resolvers (concept)">
+  const resolvers = {
+    Query: {
+      post: (_parent, args) => db.posts.findById(args.id),
+    },
+    Post: {
+      // runs only if the client asked for `author`
+      author: (post) => db.users.findById(post.authorId),
+    },
+  };
+</script>
+<p>Each field runs its own resolver, and only for fields the client asked for. That's why GraphQL never over-fetches. In NestJS you'll write resolvers as decorated class methods instead of a plain object, but the idea is the same.</p>
+
+<h2>Life of a GraphQL request</h2>
+<figure class="diagram">
+<svg viewBox="0 0 760 200" role="img" aria-label="A request flows from client to server: parse, validate against schema, execute resolvers, then a JSON response returns to the client">
+  <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="d-arrow-accent"/></marker></defs>
+  <rect x="10" y="60" width="120" height="70" rx="10" class="d-box"/>
+  <text x="38" y="92" class="d-text">Client</text><text x="30" y="112" class="d-sub">sends query</text>
+  <path d="M132 95 H 168" class="d-line-accent" marker-end="url(#a1)"/>
+  <rect x="170" y="60" width="120" height="70" rx="10" class="d-box-accent"/>
+  <text x="208" y="92" class="d-text">Parse</text><text x="186" y="112" class="d-sub">text → syntax tree</text>
+  <path d="M292 95 H 328" class="d-line-accent" marker-end="url(#a1)"/>
+  <rect x="330" y="60" width="120" height="70" rx="10" class="d-box-accent"/>
+  <text x="358" y="92" class="d-text">Validate</text><text x="346" y="112" class="d-sub">check vs. schema</text>
+  <path d="M452 95 H 488" class="d-line-accent" marker-end="url(#a1)"/>
+  <rect x="490" y="60" width="120" height="70" rx="10" class="d-box-accent"/>
+  <text x="518" y="92" class="d-text">Execute</text><text x="506" y="112" class="d-sub">call resolvers</text>
+  <path d="M612 95 H 648" class="d-line-accent" marker-end="url(#a1)"/>
+  <rect x="650" y="60" width="100" height="70" rx="10" class="d-box"/>
+  <text x="676" y="92" class="d-text">JSON</text><text x="664" y="112" class="d-sub">data + errors</text>
+  <path d="M550 132 V 168" class="d-line" stroke-dasharray="4 4"/>
+  <text x="470" y="186" class="d-mono">DB · REST APIs · cache · anything</text>
+</svg>
+<figcaption>Parse → validate → execute. Resolvers can fetch data from anywhere.</figcaption>
+</figure>
+<ol>
+  <li>The client sends an HTTP <code>POST</code> to <code>/graphql</code> with JSON like <code>{"query": "...", "variables": {...}}</code>.</li>
+  <li>The server <strong>parses</strong> the query text into a syntax tree.</li>
+  <li>It <strong>validates</strong> the tree against the schema (do these fields exist? are argument types right?). Invalid queries are rejected before any of your code runs.</li>
+  <li>It <strong>executes</strong> by walking the tree and calling the resolver for each requested field.</li>
+  <li>It returns JSON with a <code>data</code> key, and an <code>errors</code> array if anything went wrong.</li>
+</ol>
+
+<div class="callout note">
+  <strong class="title">GraphQL is not a database</strong>
+  <p>GraphQL doesn't care where data comes from. A resolver can read SQL, MongoDB, a REST API, a file, or a hard-coded array. It's a layer <em>in front of</em> your data sources.</p>
+</div>
+
+<h2>Try a real GraphQL API right now</h2>
+<p>Open your browser's DevTools console (F12) on any page and paste this. It queries a free public GraphQL API:</p>
+<script type="text/x-code" data-lang="js" data-file="Browser console">
+  fetch("https://countries.trevorblades.com/", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query: `{
+        country(code: "IN") { name capital currency emoji }
+      }`,
+    }),
+  })
+    .then((res) => res.json())
+    .then((json) => console.log(json.data));
+</script>
+<p>Now change <code>"IN"</code> to <code>"JP"</code>, or delete <code>capital</code> from the query and run it again. You've just used GraphQL. Notice it's a plain HTTP <code>POST</code> with JSON. There's no magic transport.</p>
+<div class="callout warn"><strong class="title">If it fails</strong><p>It's a third-party demo service, so if it's down just skip it. You'll have your own server in Chapter 4.</p></div>
+
+<h2>GraphQL vs REST: an honest comparison</h2>
+<table>
+  <thead><tr><th></th><th>REST</th><th>GraphQL</th></tr></thead>
+  <tbody>
+    <tr><td>Endpoints</td><td>Many (<code>/users</code>, <code>/posts/:id</code>…)</td><td>One (<code>/graphql</code>)</td></tr>
+    <tr><td>Response shape</td><td>Decided by the server</td><td>Decided by the client</td></tr>
+    <tr><td>Typing</td><td>Optional (OpenAPI)</td><td>Built in (the schema)</td></tr>
+    <tr><td>Versioning</td><td>Often <code>/v1</code>, <code>/v2</code></td><td>Evolve the schema; deprecate fields</td></tr>
+    <tr><td>HTTP caching</td><td>Easy (GET + URLs)</td><td>Harder; usually client-side caching</td></tr>
+    <tr><td>File uploads</td><td>Simple</td><td>Possible but awkward; often done via REST</td></tr>
+    <tr><td>Learning curve</td><td>Low</td><td>Medium</td></tr>
+    <tr><td>Best for</td><td>Simple CRUD, public APIs, file-heavy services</td><td>Rich UIs, many clients (web + mobile), aggregating many sources</td></tr>
+  </tbody>
+</table>
+<p>GraphQL doesn't replace REST everywhere. Many production systems use both: GraphQL for the app's data, REST for webhooks, uploads and health checks.</p>
+
+<h2>Where NestJS and React fit</h2>
+<ul>
+  <li><strong>NestJS</strong> is a structured Node.js framework (modules, dependency injection, decorators). Its <code>@nestjs/graphql</code> package lets you write a schema as TypeScript classes ("code-first") and runs <strong>Apollo Server</strong> under the hood.</li>
+  <li><strong>React</strong> renders the UI. <strong>Apollo Client</strong> sends queries, caches the results in a normalized store, and re-renders your components when data changes.</li>
+</ul>
+
+<h2>Key terms</h2>
+<table>
+  <tbody>
+    <tr><td><strong>Schema</strong></td><td>The complete, typed description of your API.</td></tr>
+    <tr><td><strong>SDL</strong></td><td>Schema Definition Language, the <code>type User { … }</code> syntax.</td></tr>
+    <tr><td><strong>Operation</strong></td><td>A query, mutation or subscription sent by a client.</td></tr>
+    <tr><td><strong>Selection set</strong></td><td>The fields inside <code>{ }</code> that you pick.</td></tr>
+    <tr><td><strong>Resolver</strong></td><td>A function that produces the value for one field.</td></tr>
+    <tr><td><strong>Introspection</strong></td><td>Asking the API to describe its own schema (powers autocomplete).</td></tr>
+  </tbody>
+</table>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> What is over-fetching, and how does GraphQL avoid it?</summary>
+  <p>Over-fetching is receiving more data than the client needs. GraphQL avoids it because the client lists the exact fields it wants, and only those fields' resolvers run.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> What happens if a query asks for a field that isn't in the schema?</summary>
+  <p>The request fails in the <strong>validation</strong> step, before any resolver runs. The response contains an <code>errors</code> array describing the unknown field.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Is GraphQL tied to a specific database?</summary>
+  <p>No. Resolvers can fetch from any source. GraphQL is an API layer, not storage.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

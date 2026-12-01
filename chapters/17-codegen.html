@@ -1,0 +1,292 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>17. Type-safe GraphQL with Codegen · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="17-codegen">
+<main><article>
+
+<p class="eyebrow">Chapter 17</p>
+<h1>Type-safe GraphQL with Codegen</h1>
+<p class="lead">Stop hand-writing result types. GraphQL Code Generator reads your schema and your operations and generates exact TypeScript types, so a typo in a query becomes a compile error.</p>
+<div class="chapter-meta"><span>⏱ 35 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>How codegen connects the server schema and client operations</li>
+    <li>Setting up the <code>client-preset</code> with a <code>codegen.ts</code> config</li>
+    <li>Using the generated <code>graphql()</code> function for fully typed hooks</li>
+    <li>Running codegen in watch mode while you work</li>
+  </ul>
+</div>
+
+<h2>Why bother?</h2>
+<p>Our hand-written types (<code>GetPostsData</code>, <code>PostCardFields</code>…) can silently drift from the real schema. Rename a field on the server and the client still compiles, then crashes at runtime. Codegen fixes this:</p>
+<figure class="diagram">
+<svg viewBox="0 0 720 150" role="img" aria-label="Codegen reads server/src/schema.gql and the graphql() calls in client source files and writes typed documents into client/src/gql">
+  <defs><marker id="a17" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="d-arrow-accent"/></marker></defs>
+  <rect x="10" y="14" width="220" height="50" rx="10" class="d-box"/><text x="26" y="44" class="d-mono">server/src/schema.gql</text>
+  <rect x="10" y="86" width="220" height="50" rx="10" class="d-box"/><text x="26" y="116" class="d-mono">graphql(`query …`) in .tsx</text>
+  <path d="M232 40 L 288 68" class="d-line-accent" marker-end="url(#a17)"/>
+  <path d="M232 110 L 288 82" class="d-line-accent" marker-end="url(#a17)"/>
+  <rect x="290" y="50" width="150" height="50" rx="10" class="d-box-accent"/><text x="312" y="80" class="d-text">graphql-codegen</text>
+  <path d="M442 75 H 488" class="d-line-accent" marker-end="url(#a17)"/>
+  <rect x="490" y="50" width="220" height="50" rx="10" class="d-box"/><text x="506" y="80" class="d-mono">client/src/gql/ (typed)</text>
+</svg>
+<figcaption>Schema + operations in, typed documents out.</figcaption>
+</figure>
+
+<h2>1. Install</h2>
+<p>In <code>client/</code>:</p>
+<script type="text/x-code" data-lang="bash">
+  npm i -D @graphql-codegen/cli @graphql-codegen/client-preset
+</script>
+
+<h2>2. Configure</h2>
+<p>We point codegen at the schema file Nest already generates, so the server doesn't even need to be running:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/codegen.ts">
+  import type { CodegenConfig } from '@graphql-codegen/cli';
+
+  const config: CodegenConfig = {
+    // the SDL that NestJS writes on every start (Chapter 4)
+    schema: '../server/src/schema.gql',
+    // every file that may contain graphql(`...`) calls
+    documents: ['src/**/*.{ts,tsx}', '!src/gql/**/*'],
+    ignoreNoDocuments: true,
+    generates: {
+      './src/gql/': {
+        preset: 'client',
+        presetConfig: {
+          fragmentMasking: false, // keep fragment fields directly on the result (simpler)
+        },
+        config: {
+          useTypeImports: true,   // required by Vite's verbatimModuleSyntax
+          enumsAsTypes: true,     // 'DRAFT' | 'PUBLISHED' unions instead of TS enums
+          nonOptionalTypename: true, // include __typename in result types (optimisticResponse needs it)
+          scalars: {
+            DateTime: 'string',   // JSON has no Date: DateTime arrives as an ISO string
+            HexColor: 'string',
+          },
+        },
+      },
+    },
+  };
+
+  export default config;
+</script>
+<p>Add scripts to <code>client/package.json</code>:</p>
+<script type="text/x-code" data-lang="json" data-file="client/package.json (scripts)">
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "codegen": "graphql-codegen",
+    "codegen:watch": "graphql-codegen --watch"
+  }
+</script>
+<p>Keep any other scripts Vite created (such as <code>lint</code> and <code>preview</code>). Run it once:</p>
+<script type="text/x-code" data-lang="bash">
+  npm run codegen
+</script>
+<p>You get <code>src/gql/</code> with <code>graphql.ts</code> (all schema types), <code>gql.ts</code> (the typed <code>graphql()</code> function) and <code>index.ts</code>. Commit them, or regenerate in CI; either is fine as long as you're consistent.</p>
+<div class="callout tip">
+  <strong class="title">The VS Code GraphQL extension, configured</strong>
+  <p>Create <code>client/graphql.config.ts</code> with <code>export default {'{'} schema: '../server/src/schema.gql', documents: 'src/**/*.{'{'}ts,tsx{'}'}' {'}'};</code> to get autocomplete and red squiggles inside <code>graphql(`…`)</code> strings.</p>
+</div>
+
+<h2>3. Rewrite the operations</h2>
+<p>Swap <code>gql</code> for the generated <code>graphql</code> function and delete every hand-written type. Fragments are referenced by name; there's no <code>${'{'}…{'}'}</code> interpolation, because the preset includes them for you:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/graphql/posts.ts">
+  import { graphql } from '../gql';
+
+  export const POST_CARD_FIELDS = graphql(`
+    fragment PostCardFields on Post {
+      id
+      title
+      excerpt(length: 140)
+      status
+      createdAt
+      readingTimeMinutes
+      author { id name }
+    }
+  `);
+
+  export const GET_POSTS = graphql(`
+    query GetPosts($skip: Int, $take: Int, $search: String, $status: PostStatus, $authorId: ID) {
+      posts(skip: $skip, take: $take, search: $search, status: $status, authorId: $authorId) {
+        totalCount
+        hasMore
+        items { ...PostCardFields }
+      }
+    }
+  `);
+
+  export const GET_POST = graphql(`
+    query GetPost($id: ID!) {
+      post(id: $id) { ...PostCardFields content views }
+    }
+  `);
+
+  export const CREATE_POST = graphql(`
+    mutation CreatePost($input: CreatePostInput!) {
+      createPost(input: $input) { ...PostCardFields }
+    }
+  `);
+
+  export const SET_POST_STATUS = graphql(`
+    mutation SetPostStatus($id: ID!, $status: PostStatus!) {
+      updatePost(id: $id, input: { status: $status }) { id status }
+    }
+  `);
+
+  export const DELETE_POST = graphql(`
+    mutation DeletePost($id: ID!) {
+      deletePost(id: $id)
+    }
+  `);
+
+  export const POST_ADDED = graphql(`
+    subscription OnPostAdded {
+      postAdded { id title author { id name } }
+    }
+  `);
+</script>
+<script type="text/x-code" data-lang="ts" data-file="client/src/graphql/auth.ts">
+  import { graphql } from '../gql';
+
+  export const ME_FIELDS = graphql(`
+    fragment MeFields on User { id name email role }
+  `);
+
+  export const ME = graphql(`
+    query Me { me { ...MeFields } }
+  `);
+
+  export const LOGIN = graphql(`
+    mutation Login($input: LoginInput!) {
+      login(input: $input) { accessToken user { ...MeFields } }
+    }
+  `);
+
+  export const REGISTER = graphql(`
+    mutation Register($input: RegisterInput!) {
+      register(input: $input) { accessToken user { ...MeFields } }
+    }
+  `);
+</script>
+<p>Run <code>npm run codegen</code> again. Now the generated module also exports a type for every operation and fragment: <code>GetPostsQuery</code>, <code>GetPostsQueryVariables</code>, <code>PostCardFieldsFragment</code>, <code>MeFieldsFragment</code>, <code>PostStatus</code>…</p>
+
+<h2>4. Update components: delete generics, keep types</h2>
+<p>Hooks infer everything from the document. Remove the <code>&lt;Data, Vars&gt;</code> generics and import shared types from <code>../gql/graphql</code>:</p>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/components/PostList.tsx">
+  import { useQuery } from '@apollo/client/react';
+  import { useAuth } from '../auth/AuthContext';
+  import type { GetPostsQueryVariables } from '../gql/graphql';
+  import { GET_POSTS } from '../graphql/posts';
+  import { errorMessage } from '../lib/errors';
+  import { PostCard } from './PostCard';
+
+  export function PostList({ variables = { take: 10 } }: { variables?: GetPostsQueryVariables }) {
+    const { user } = useAuth();
+    // data is typed as GetPostsQuery, variables are checked against GetPostsQueryVariables
+    const { data, loading, error, refetch } = useQuery(GET_POSTS, {
+      variables,
+      fetchPolicy: 'cache-and-network',
+    });
+
+    if (loading && !data) return <p>Loading posts…</p>;
+    if (error && !data) return <p className="error">{errorMessage(error)}</p>;
+
+    return (
+      <section>
+        <div className="row">
+          <p className="muted" style={{ flex: 1 }}>{data?.posts.totalCount ?? 0} posts</p>
+          <button className="secondary" onClick={() => void refetch()}>Refresh</button>
+        </div>
+        {data?.posts.items.map((post) => (
+          <PostCard
+            key={post.id}
+            post={post}
+            canEdit={!!user && (user.id === post.author.id || user.role === 'ADMIN')}
+          />
+        ))}
+      </section>
+    );
+  }
+</script>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/components/PostCard.tsx (changed lines)">
+  import type { PostCardFieldsFragment, PostStatus } from '../gql/graphql';
+  import { DELETE_POST, SET_POST_STATUS } from '../graphql/posts';
+
+  export function PostCard({ post, canEdit = true }: { post: PostCardFieldsFragment; canEdit?: boolean }) {
+    const [setStatus] = useMutation(SET_POST_STATUS);   // no generics
+    const [deletePost, { loading: deleting }] = useMutation(DELETE_POST);
+
+    // optimisticResponse is now type-checked against the real result type,
+    // which includes the root __typename:
+    await setStatus({
+      variables: { id: post.id, status: nextStatus },
+      optimisticResponse: {
+        __typename: 'Mutation',
+        updatePost: { __typename: 'Post', id: post.id, status: nextStatus },
+      },
+    });
+    // …rest unchanged
+  }
+</script>
+<p>Do the same in the remaining files:</p>
+<table>
+  <thead><tr><th>File</th><th>Change</th></tr></thead>
+  <tbody>
+    <tr><td><code>NewPostForm.tsx</code></td><td><code>useMutation(CREATE_POST, …)</code>; import <code>PostStatus</code> from <code>../gql/graphql</code></td></tr>
+    <tr><td><code>AuthContext.tsx</code></td><td><code>useQuery(ME, …)</code>; <code>type Me = MeFieldsFragment</code></td></tr>
+    <tr><td><code>LoginPage.tsx</code> / <code>RegisterPage.tsx</code></td><td><code>useMutation(LOGIN)</code> / <code>useMutation(REGISTER)</code>, no generics</td></tr>
+    <tr><td><code>NewPostsBanner.tsx</code></td><td><code>useSubscription(POST_ADDED, …)</code>; type the list as <code>OnPostAddedSubscription['postAdded'][]</code></td></tr>
+  </tbody>
+</table>
+<p>Run <code>npx tsc -b</code> (or just watch your editor). Fix the red squiggles. Each one is a place where your hand-written types and the real schema disagreed.</p>
+
+<h2>5. Feel the safety net</h2>
+<ol>
+  <li>In <code>GET_POSTS</code>, rename <code>readingTimeMinutes</code> to <code>readingTime</code> and run <code>npm run codegen</code>. It fails: <em>Cannot query field "readingTime" on type "Post"</em>.</li>
+  <li>Undo that. Now in <code>PostCard.tsx</code>, write <code>post.autor.name</code>. TypeScript underlines it at once.</li>
+  <li>On the server, add a field to <code>Post</code> (e.g. <code>@Field() slug: string</code>). Nest rewrites <code>schema.gql</code>, codegen in watch mode picks it up, and autocomplete offers <code>slug</code> in your client queries.</li>
+</ol>
+
+<h2>6. Daily workflow</h2>
+<script type="text/x-code" data-lang="text" data-file="Three terminals">
+  server/  →  npm run start:dev       (rewrites schema.gql on change)
+  client/  →  npm run codegen:watch   (regenerates types on schema or query change)
+  client/  →  npm run dev             (Vite)
+</script>
+<div class="callout note">
+  <strong class="title">In CI</strong>
+  <p>Run <code>npm run codegen</code> before <code>npm run build</code>. If someone changed the schema in a way that breaks a client query, the build fails <em>before</em> deploy rather than in production.</p>
+</div>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Type the <code>update</code> function in <code>PostCard</code></summary>
+<p>With codegen there's nothing to do: in <code>update(cache, {'{'} data {'}'})</code>, <code>data</code> is already <code>DeletePostMutation | null | undefined</code>. Hover over it in VS Code to check.</p>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Generate server-side resolver types?</summary>
+<p>Not needed with Nest code-first: your classes <em>are</em> the types. Codegen's <code>typescript-resolvers</code> plugin is for schema-first servers.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why do <code>graphql()</code> calls need to be static template strings?</summary>
+<p>Codegen finds them by reading your source code, not by running it. Interpolated variables can't be analyzed. The generated <code>graphql()</code> looks up the precompiled document by its exact text.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> What's a <code>TypedDocumentNode</code>?</summary>
+<p>A parsed GraphQL document that carries its result and variables types as TypeScript generics. Apollo's hooks read those generics, which is why <code>useQuery(GET_POSTS)</code> needs no type arguments.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

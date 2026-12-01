@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>21. Configuration &amp; Deployment · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="21-deployment">
+<main><article>
+
+<p class="eyebrow">Chapter 21</p>
+<h1>Configuration &amp; Deployment</h1>
+<p class="lead">Move secrets into environment variables, switch to Postgres with migrations, and package the server and client as Docker containers you can run anywhere.</p>
+<div class="chapter-meta"><span>⏱ 50 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>Typed configuration with <code>@nestjs/config</code> and <code>.env</code> files</li>
+    <li>Async module setup (<code>forRootAsync</code>, <code>registerAsync</code>) driven by config</li>
+    <li>Postgres + TypeORM migrations instead of <code>synchronize</code></li>
+    <li>Dockerfiles for the NestJS server and the React client, and a docker-compose stack</li>
+    <li>Deployment gotchas: WebSockets, CORS, build-time env vars</li>
+  </ul>
+</div>
+
+<h2>1. Environment configuration</h2>
+<script type="text/x-code" data-lang="bash">
+  npm i @nestjs/config dotenv pg
+</script>
+<script type="text/x-code" data-lang="env" data-file="server/.env (never commit this)">
+  NODE_ENV=development
+  PORT=3000
+  JWT_SECRET=replace-with-a-long-random-string
+  CORS_ORIGIN=http://localhost:5173
+
+  # SQLite for local dev…
+  DB_PATH=db.sqlite
+  # …or set DATABASE_URL to use Postgres instead
+  # DATABASE_URL=postgres://devnotes:devnotes@localhost:5432/devnotes
+</script>
+<script type="text/x-code" data-lang="env" data-file="server/.env.example (commit this one)">
+  NODE_ENV=development
+  PORT=3000
+  JWT_SECRET=
+  CORS_ORIGIN=http://localhost:5173
+  DB_PATH=db.sqlite
+  DATABASE_URL=
+</script>
+<p>Add <code>.env</code> to <code>server/.gitignore</code>. Generate a strong secret with:</p>
+<script type="text/x-code" data-lang="bash">
+  node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
+</script>
+
+<h2>2. Config-driven modules</h2>
+<p>Load the config first, then build TypeORM and JWT from it. Here's the database part of <code>AppModule</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/src/app.module.ts (imports)">
+  import { ConfigModule, ConfigService } from '@nestjs/config';
+  import { TypeOrmModule, TypeOrmModuleOptions } from '@nestjs/typeorm';
+
+      ConfigModule.forRoot({ isGlobal: true }), // reads .env into process.env
+
+      TypeOrmModule.forRootAsync({
+        inject: [ConfigService],
+        useFactory: (config: ConfigService): TypeOrmModuleOptions => {
+          const url = config.get<string>('DATABASE_URL');
+          if (url) {
+            return {
+              type: 'postgres',
+              url,
+              autoLoadEntities: true,
+              synchronize: false,                               // never in prod
+              migrations: [join(import.meta.dirname, 'migrations/*.js')], // compiled migrations
+              migrationsRun: true,                              // apply pending ones on boot
+              ssl: config.get('DB_SSL') === 'true' ? { rejectUnauthorized: false } : false,
+            };
+          }
+          return {
+            type: 'better-sqlite3',
+            database: config.get<string>('DB_PATH', 'db.sqlite'),
+            autoLoadEntities: true,
+            synchronize: true,
+          };
+        },
+      }),
+</script>
+<p>And the JWT module in <code>AuthModule</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/src/auth/auth.module.ts">
+  import { Module } from '@nestjs/common';
+  import { ConfigService } from '@nestjs/config';
+  import { JwtModule } from '@nestjs/jwt';
+  import { UsersModule } from '../users/users.module.js';
+  import { AuthResolver } from './auth.resolver.js';
+  import { AuthService } from './auth.service.js';
+
+  @Module({
+    imports: [
+      UsersModule,
+      JwtModule.registerAsync({
+        global: true,
+        inject: [ConfigService],
+        useFactory: (config: ConfigService) => ({
+          secret: config.getOrThrow<string>('JWT_SECRET'), // crash at boot if missing
+          signOptions: { expiresIn: '7d' },
+        }),
+      }),
+    ],
+    providers: [AuthService, AuthResolver],
+  })
+  export class AuthModule {}
+</script>
+<div class="callout tip">
+  <strong class="title">Fail fast</strong>
+  <p><code>getOrThrow</code> makes a missing secret a startup error instead of a silent fallback to a guessable default. For stricter checks, pass a <code>validate</code> function or a Joi/zod schema to <code>ConfigModule.forRoot</code>.</p>
+</div>
+
+<h2>3. Postgres locally with Docker</h2>
+<script type="text/x-code" data-lang="bash">
+  docker run -d --name devnotes-db -p 5432:5432 -e POSTGRES_USER=devnotes -e POSTGRES_PASSWORD=devnotes -e POSTGRES_DB=devnotes postgres:17
+</script>
+<p>Uncomment <code>DATABASE_URL</code> in <code>.env</code>. Before starting the server you need a migration, because <code>synchronize</code> is off for Postgres.</p>
+
+<h2>4. Migrations</h2>
+<p>The TypeORM CLI needs its own <code>DataSource</code> file:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/src/data-source.ts">
+  import 'dotenv/config';
+  import { DataSource } from 'typeorm';
+
+  // Used only by the TypeORM CLI (generate/run migrations), not by the app
+  export default new DataSource({
+    type: 'postgres',
+    url: process.env.DATABASE_URL,
+    entities: [import.meta.dirname + '/**/*.entity.js'],
+    migrations: [import.meta.dirname + '/migrations/*.js'],
+  });
+</script>
+<script type="text/x-code" data-lang="json" data-file="server/package.json (scripts)">
+  "migration:generate": "npm run build && typeorm migration:generate -d dist/data-source.js",
+  "migration:run": "npm run build && typeorm migration:run -d dist/data-source.js",
+  "migration:revert": "typeorm migration:revert -d dist/data-source.js"
+</script>
+<script type="text/x-code" data-lang="bash">
+  npm run migration:generate -- src/migrations/Init
+  npm run start:dev       # migrationsRun applies it on boot
+</script>
+<p>The workflow from now on: change an entity → <code>migration:generate -- src/migrations/AddSlugToPost</code> → <strong>read the generated SQL</strong> → commit → it runs on the next deploy.</p>
+
+<h2>5. Dockerize the server</h2>
+<script type="text/x-code" data-lang="dockerfile" data-file="server/Dockerfile">
+  # ---- build stage ----
+  FROM node:22-slim AS build
+  WORKDIR /app
+  COPY package*.json ./
+  RUN npm ci
+  COPY . .
+  RUN npm run build
+
+  # ---- runtime stage ----
+  FROM node:22-slim
+  WORKDIR /app
+  ENV NODE_ENV=production
+  COPY package*.json ./
+  RUN npm ci --omit=dev
+  COPY --from=build /app/dist ./dist
+  EXPOSE 3000
+  CMD ["node", "dist/main.js"]
+</script>
+<script type="text/x-code" data-lang="text" data-file="server/.dockerignore">
+  node_modules
+  dist
+  .env
+  db.sqlite
+  coverage
+</script>
+<div class="callout note">
+  <strong class="title">The schema file in production</strong>
+  <p>Chapter 20 set <code>autoSchemaFile: isProd ? true : join(…)</code>. In production the schema is built in memory, so the container doesn't need a writable <code>src/</code> folder.</p>
+</div>
+
+<h2>6. Dockerize the client</h2>
+<p>Vite inlines <code>VITE_*</code> variables <strong>at build time</strong>, so the API URL is a build argument, not a runtime env var:</p>
+<script type="text/x-code" data-lang="dockerfile" data-file="client/Dockerfile">
+  FROM node:22-slim AS build
+  WORKDIR /app
+  COPY package*.json ./
+  RUN npm ci
+  COPY . .
+  ARG VITE_GRAPHQL_URL=http://localhost:3000/graphql
+  ENV VITE_GRAPHQL_URL=$VITE_GRAPHQL_URL
+  RUN npm run build
+
+  FROM nginx:alpine
+  COPY nginx.conf /etc/nginx/conf.d/default.conf
+  COPY --from=build /app/dist /usr/share/nginx/html
+  EXPOSE 80
+</script>
+<script type="text/x-code" data-lang="text" data-file="client/nginx.conf">
+  server {
+    listen 80;
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # single-page app: unknown paths (like /me) serve index.html
+    location / {
+      try_files $uri $uri/ /index.html;
+    }
+  }
+</script>
+<p>The client's <code>npm run build</code> runs <code>tsc -b</code>, which needs the generated <code>src/gql</code> folder. Either commit it, or <code>COPY ../server/src/schema.gql</code> and run codegen in the Dockerfile.</p>
+
+<h2>7. The whole stack with docker compose</h2>
+<script type="text/x-code" data-lang="yaml" data-file="learn_graphql/docker-compose.yml">
+  services:
+    db:
+      image: postgres:17
+      environment:
+        POSTGRES_USER: devnotes
+        POSTGRES_PASSWORD: devnotes
+        POSTGRES_DB: devnotes
+      volumes:
+        - pgdata:/var/lib/postgresql/data
+      healthcheck:
+        test: ["CMD-SHELL", "pg_isready -U devnotes"]
+        interval: 5s
+        retries: 10
+
+    server:
+      build: ./server
+      environment:
+        NODE_ENV: production
+        PORT: 3000
+        DATABASE_URL: postgres://devnotes:devnotes@db:5432/devnotes
+        JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET in your shell or a root .env file}
+        CORS_ORIGIN: http://localhost:8080
+      ports:
+        - "3000:3000"
+      depends_on:
+        db:
+          condition: service_healthy
+
+    client:
+      build:
+        context: ./client
+        args:
+          VITE_GRAPHQL_URL: http://localhost:3000/graphql
+      ports:
+        - "8080:80"
+      depends_on:
+        - server
+
+  volumes:
+    pgdata:
+</script>
+<script type="text/x-code" data-lang="bash">
+  # from learn_graphql/ (generate the Init migration first, see step 4)
+  docker compose up --build
+</script>
+<p>Open <a href="http://localhost:8080" target="_blank" rel="noopener">localhost:8080</a>. The seed service is skipped in production, so register a user, or temporarily set <code>NODE_ENV</code> to something else on first boot to seed.</p>
+
+<h2>8. Hosting options</h2>
+<table>
+  <thead><tr><th>Piece</th><th>Easy options</th><th>Watch out for</th></tr></thead>
+  <tbody>
+    <tr><td>NestJS API</td><td>Render, Railway, Fly.io, a VPS with Docker</td><td>Must support <strong>WebSockets</strong> for subscriptions; one instance unless PubSub uses Redis</td></tr>
+    <tr><td>Postgres</td><td>The host's managed Postgres, Neon, Supabase</td><td>SSL settings (<code>DB_SSL=true</code>), connection limits</td></tr>
+    <tr><td>React client</td><td>Any static host: Netlify, Vercel, Cloudflare Pages, S3</td><td>SPA fallback to <code>index.html</code>; <code>VITE_GRAPHQL_URL</code> at build time</td></tr>
+  </tbody>
+</table>
+<div class="callout warn">
+  <strong class="title">Behind a reverse proxy?</strong>
+  <p>Nginx and similar proxies must forward WebSocket upgrades for <code>/graphql</code> (<code>proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";</code>). Use <code>wss://</code> when your site is served over HTTPS.</p>
+</div>
+
+<h2>Pre-launch checklist</h2>
+<ul>
+  <li>☐ <code>NODE_ENV=production</code>, strong <code>JWT_SECRET</code>, correct <code>CORS_ORIGIN</code></li>
+  <li>☐ <code>synchronize: false</code>, migrations generated, reviewed and committed</li>
+  <li>☐ Chapter 20 checklist done (introspection, limits, masking)</li>
+  <li>☐ Health check route (the REST <code>GET /</code> from Chapter 3 works)</li>
+  <li>☐ Client built against the production API URL; codegen run in CI</li>
+  <li>☐ Logs and error tracking (e.g. Sentry) wired up</li>
+  <li>☐ Database backups enabled</li>
+</ul>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why can't you change <code>VITE_GRAPHQL_URL</code> by setting an environment variable on the running nginx container?</summary>
+<p>Vite replaces <code>import.meta.env.VITE_*</code> with literal strings during <code>vite build</code>. The built JS files are static, so you rebuild per environment (or load a runtime <code>config.json</code> if you need one build for many environments).</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why is <code>synchronize: true</code> dangerous in production?</summary>
+<p>It changes the schema automatically to match entities. A renamed property can be applied as "drop column + add column", destroying data with no review step.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/dockerfile.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/yaml.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

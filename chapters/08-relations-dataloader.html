@@ -1,0 +1,549 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>8. Relations, Field Resolvers &amp; DataLoader · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="08-relations-dataloader">
+<main><article>
+
+<p class="eyebrow">Chapter 8</p>
+<h1>Relations, Field Resolvers &amp; DataLoader</h1>
+<p class="lead">Graphs are about connections. Add users, link posts to their authors, resolve the relation in both directions, and then fix the famous <strong>N+1 query problem</strong> with DataLoader.</p>
+<div class="chapter-meta"><span>⏱ 50 min</span><span>🛠 Hands-on</span><span>⭐ Core concept</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>One-to-many relations in TypeORM and GraphQL</li>
+    <li>Resolving relations with <code>@ResolveField</code>, and why that's better than eager joins</li>
+    <li>How to <em>see</em> the N+1 problem in your SQL logs</li>
+    <li>Per-request DataLoaders through the GraphQL context</li>
+    <li>Structuring modules to avoid circular dependencies</li>
+  </ul>
+</div>
+
+<h2>1. Start from a fresh database</h2>
+<p>We're about to add a required <code>authorId</code> column to <code>posts</code>. Existing rows have no author, so delete the dev database:</p>
+<script type="text/x-code" data-lang="bash">
+  # in server/ (stop the server first)
+  rm db.sqlite          # PowerShell: Remove-Item db.sqlite
+</script>
+
+<h2>2. The users feature</h2>
+<script type="text/x-code" data-lang="bash">
+  npx nest g module users
+  npx nest g service users --no-spec
+  npx nest g resolver users --no-spec
+</script>
+
+<script type="text/x-code" data-lang="ts" data-file="src/users/role.enum.ts">
+  import { registerEnumType } from '@nestjs/graphql';
+
+  export enum Role {
+    USER = 'USER',
+    ADMIN = 'ADMIN',
+  }
+
+  registerEnumType(Role, { name: 'Role' });
+</script>
+
+<script type="text/x-code" data-lang="ts" data-file="src/users/user.entity.ts">
+  import { Field, ID, ObjectType } from '@nestjs/graphql';
+  import { Column, CreateDateColumn, Entity, OneToMany, PrimaryGeneratedColumn, type Relation } from 'typeorm';
+  import { Post } from '../posts/post.entity.js';
+  import { Role } from './role.enum.js';
+
+  @Entity('users')
+  @ObjectType()
+  export class User {
+    @PrimaryGeneratedColumn('uuid')
+    @Field(() => ID)
+    id: string;
+
+    @Column({ unique: true })
+    @Field()
+    email: string;
+
+    @Column()
+    @Field()
+    name: string;
+
+    @Column({ type: 'simple-enum', enum: Role, default: Role.USER })
+    @Field(() => Role)
+    role: Role;
+
+    // DB relation only: NO @Field here. The GraphQL field is added by a @ResolveField.
+    @OneToMany(() => Post, (post) => post.author)
+    posts: Relation<Post[]>; // Relation<> avoids an ESM circular-import crash (see below)
+
+    @CreateDateColumn()
+    @Field()
+    createdAt: Date;
+  }
+</script>
+
+<p>Add the other side of the relation to <code>Post</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/post.entity.ts (additions)">
+  import { Column, CreateDateColumn, Entity, JoinColumn, ManyToOne, PrimaryGeneratedColumn, UpdateDateColumn, type Relation } from 'typeorm';
+  import { User } from '../users/user.entity.js';
+
+  // inside class Post:
+
+    @ManyToOne(() => User, (user) => user.posts, { onDelete: 'CASCADE' })
+    @JoinColumn({ name: 'authorId' })
+    author: Relation<User>; // no @Field, resolved by PostsResolver.author()
+
+    @Column()
+    authorId: string;      // the raw foreign key, handy for loaders
+</script>
+<div class="callout tip">
+  <strong class="title">Why keep <code>authorId</code> as its own column?</strong>
+  <p>When we load a post we get <code>authorId</code> for free, without a join. That lets the <code>author</code> field resolver look the user up only if the client actually asks for it.</p>
+</div>
+<div class="callout warn">
+  <strong class="title">Why <code>Relation&lt;User&gt;</code> and not just <code>User</code>?</strong>
+  <p><code>user.entity.ts</code> imports <code>post.entity.ts</code> and vice versa. With ES modules, TypeScript's decorator metadata would reference the other class before it's initialized, and the server crashes with <em>Cannot access 'User' before initialization</em>. Wrapping the type in TypeORM's <code>Relation&lt;…&gt;</code> stops TypeScript from emitting that reference. Use it on <strong>both sides</strong> of every relation.</p>
+</div>
+
+<h3>Users input, service, module</h3>
+<script type="text/x-code" data-lang="ts" data-file="src/users/dto/create-user.input.ts">
+  import { Field, InputType } from '@nestjs/graphql';
+  import { IsEmail, IsString, Length } from 'class-validator';
+
+  @InputType()
+  export class CreateUserInput {
+    @Field()
+    @IsEmail()
+    email: string;
+
+    @Field()
+    @IsString()
+    @Length(2, 50)
+    name: string;
+  }
+</script>
+
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.service.ts">
+  import { ConflictException, Injectable } from '@nestjs/common';
+  import { InjectRepository } from '@nestjs/typeorm';
+  import { In, Repository } from 'typeorm';
+  import { CreateUserInput } from './dto/create-user.input.js';
+  import { User } from './user.entity.js';
+
+  @Injectable()
+  export class UsersService {
+    constructor(@InjectRepository(User) private readonly usersRepo: Repository<User>) {}
+
+    async create(input: CreateUserInput): Promise<User> {
+      const exists = await this.usersRepo.existsBy({ email: input.email });
+      if (exists) throw new ConflictException('Email already in use');
+      return this.usersRepo.save(this.usersRepo.create(input));
+    }
+
+    findAll(): Promise<User[]> {
+      return this.usersRepo.find({ order: { createdAt: 'ASC' } });
+    }
+
+    findOne(id: string): Promise<User | null> {
+      return this.usersRepo.findOneBy({ id });
+    }
+
+    findByEmail(email: string): Promise<User | null> {
+      return this.usersRepo.findOneBy({ email });
+    }
+
+    /** Batch lookup used by DataLoader */
+    findByIds(ids: readonly string[]): Promise<User[]> {
+      return this.usersRepo.findBy({ id: In([...ids]) });
+    }
+  }
+</script>
+
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.module.ts">
+  import { Module } from '@nestjs/common';
+  import { TypeOrmModule } from '@nestjs/typeorm';
+  import { User } from './user.entity.js';
+  import { UsersResolver } from './users.resolver.js';
+  import { UsersService } from './users.service.js';
+
+  @Module({
+    imports: [TypeOrmModule.forFeature([User])],
+    providers: [UsersResolver, UsersService],
+    exports: [UsersService],
+  })
+  export class UsersModule {}
+</script>
+
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.resolver.ts">
+  import { Args, ID, Mutation, Query, Resolver } from '@nestjs/graphql';
+  import { CreateUserInput } from './dto/create-user.input.js';
+  import { User } from './user.entity.js';
+  import { UsersService } from './users.service.js';
+
+  @Resolver(() => User)
+  export class UsersResolver {
+    constructor(private readonly usersService: UsersService) {}
+
+    @Query(() => [User])
+    users(): Promise<User[]> {
+      return this.usersService.findAll();
+    }
+
+    @Query(() => User, { nullable: true })
+    user(@Args('id', { type: () => ID }) id: string): Promise<User | null> {
+      return this.usersService.findOne(id);
+    }
+
+    // Temporary: replaced by `register` in Chapter 9
+    @Mutation(() => User)
+    createUser(@Args('input') input: CreateUserInput): Promise<User> {
+      return this.usersService.create(input);
+    }
+  }
+</script>
+
+<h2>3. Posts need an author</h2>
+<p>Update <code>PostsService.create</code> to take the author's id, and add a batch method we'll need soon:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.service.ts (changes)">
+  import { In, Repository } from 'typeorm';
+
+    create(input: CreatePostInput, authorId: string): Promise<Post> {
+      const post = this.postsRepo.create({
+        ...input,
+        status: input.status ?? PostStatus.DRAFT,
+        authorId,
+      });
+      return this.postsRepo.save(post);
+    }
+
+    /** Batch lookup used by DataLoader */
+    findByAuthorIds(authorIds: readonly string[]): Promise<Post[]> {
+      return this.postsRepo.find({
+        where: { authorId: In([...authorIds]) },
+        order: { createdAt: 'DESC' },
+      });
+    }
+</script>
+<p>And give the <code>createPost</code> mutation a temporary <code>authorId</code> argument (Chapter 9 replaces it with the logged-in user):</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts (change)">
+    @Mutation(() => Post)
+    createPost(
+      @Args('input') input: CreatePostInput,
+      @Args('authorId', { type: () => ID }) authorId: string,
+    ): Promise<Post> {
+      return this.postsService.create(input, authorId);
+    }
+</script>
+
+<h2>4. Resolve the relations (naive version first)</h2>
+<p>Add an <code>author</code> field to <code>Post</code>. <code>PostsModule</code> needs <code>UsersService</code>, so import <code>UsersModule</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.module.ts">
+  import { Module } from '@nestjs/common';
+  import { TypeOrmModule } from '@nestjs/typeorm';
+  import { UsersModule } from '../users/users.module.js';
+  import { Post } from './post.entity.js';
+  import { PostsResolver } from './posts.resolver.js';
+  import { PostsService } from './posts.service.js';
+  import { UserPostsResolver } from './user-posts.resolver.js';
+
+  @Module({
+    imports: [TypeOrmModule.forFeature([Post]), UsersModule],
+    providers: [PostsResolver, UserPostsResolver, PostsService],
+    exports: [PostsService],
+  })
+  export class PostsModule {}
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts (naive author field)">
+  import { User } from '../users/user.entity.js';
+  import { UsersService } from '../users/users.service.js';
+
+  // constructor now takes both services
+  constructor(
+    private readonly postsService: PostsService,
+    private readonly usersService: UsersService,
+  ) {}
+
+  @ResolveField(() => User)
+  author(@Parent() post: Post): Promise<User | null> {
+    return this.usersService.findOne(post.authorId); // one query PER post 😬
+  }
+</script>
+<p>For the other direction, <code>User.posts</code>, we use a second resolver for the <code>User</code> type that lives <strong>in the posts module</strong>. That way <code>UsersModule</code> never needs to import <code>PostsModule</code>, so the modules don't depend on each other in a circle:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/user-posts.resolver.ts (naive)">
+  import { Parent, ResolveField, Resolver } from '@nestjs/graphql';
+  import { User } from '../users/user.entity.js';
+  import { Post } from './post.entity.js';
+  import { PostsService } from './posts.service.js';
+
+  @Resolver(() => User)
+  export class UserPostsResolver {
+    constructor(private readonly postsService: PostsService) {}
+
+    @ResolveField(() => [Post])
+    posts(@Parent() user: User): Promise<Post[]> {
+      return this.postsService.findByAuthorIds([user.id]); // one query PER user 😬
+    }
+  }
+</script>
+
+<h3>Create some data</h3>
+<p>Create two users, then a few posts for each, using the returned ids:</p>
+<script type="text/x-code" data-lang="graphql">
+  mutation {
+    ada: createUser(input: { email: "ada@example.com", name: "Ada" }) { id }
+    alan: createUser(input: { email: "alan@example.com", name: "Alan" }) { id }
+  }
+</script>
+<script type="text/x-code" data-lang="graphql">
+  mutation NewPost($authorId: ID!) {
+    createPost(
+      authorId: $authorId
+      input: { title: "Graphs everywhere", content: "Everything is connected in a graph." }
+    ) { id title author { name } }
+  }
+</script>
+<p>Now traverse the graph both ways:</p>
+<script type="text/x-code" data-lang="graphql">
+  query Graph {
+    posts {
+      title
+      author {
+        name
+        posts { title }     # author's other posts
+      }
+    }
+  }
+</script>
+
+<h2>5. See the N+1 problem</h2>
+<p>Set <code>logging: true</code> in <code>TypeOrmModule.forRoot</code>, create about 6 posts, and run the <code>Graph</code> query again. Count the <code>SELECT</code>s in your terminal:</p>
+<script type="text/x-code" data-lang="text" data-file="Terminal output (simplified)">
+  query: SELECT ... FROM "posts"                          ← 1 query for the list
+  query: SELECT ... FROM "users" WHERE "id" = ?            ← author of post 1
+  query: SELECT ... FROM "users" WHERE "id" = ?            ← author of post 2
+  query: SELECT ... FROM "users" WHERE "id" = ?            ← … N times
+  query: SELECT ... FROM "posts" WHERE "authorId" IN (?)   ← posts of author 1
+  query: SELECT ... FROM "posts" WHERE "authorId" IN (?)   ← … N more times
+</script>
+<p>One query for the list plus <strong>N</strong> for the authors (and N more for nested posts). With 100 posts that's 200+ queries for one request, often fetching the same user again and again. This is <strong>the N+1 problem</strong>, and every GraphQL server runs into it.</p>
+
+<h2>6. The fix: DataLoader</h2>
+<p><a href="https://github.com/graphql/dataloader" target="_blank" rel="noopener">DataLoader</a> collects every <code>.load(id)</code> call made during one tick of the event loop, then calls your <strong>batch function once</strong> with all the ids. It also caches results per request, so the same user is never fetched twice.</p>
+<figure class="diagram">
+<svg viewBox="0 0 720 170" role="img" aria-label="Six load calls with ids 1,2,1,3,2,1 are collected by DataLoader into one batch call with unique ids 1,2,3, resulting in a single SQL query">
+  <defs><marker id="a8" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="d-arrow-accent"/></marker></defs>
+  <text x="10" y="30" class="d-sub">resolvers call…</text>
+  <text x="10" y="56" class="d-mono">load("1")  load("2")</text>
+  <text x="10" y="80" class="d-mono">load("1")  load("3")</text>
+  <text x="10" y="104" class="d-mono">load("2")  load("1")</text>
+  <path d="M190 80 H 246" class="d-line-accent" marker-end="url(#a8)"/>
+  <rect x="250" y="44" width="190" height="72" rx="10" class="d-box-accent"/>
+  <text x="270" y="74" class="d-text">DataLoader</text>
+  <text x="270" y="96" class="d-sub">dedupe + batch + cache</text>
+  <path d="M442 80 H 498" class="d-line-accent" marker-end="url(#a8)"/>
+  <rect x="500" y="44" width="210" height="72" rx="10" class="d-box"/>
+  <text x="516" y="74" class="d-mono">batch(["1","2","3"])</text>
+  <text x="516" y="96" class="d-sub">→ 1 SQL query: WHERE id IN (…)</text>
+</svg>
+<figcaption>Six calls, three unique ids, one query.</figcaption>
+</figure>
+
+<script type="text/x-code" data-lang="bash">
+  npm i dataloader
+</script>
+
+<h3>Create the loaders</h3>
+<script type="text/x-code" data-lang="ts" data-file="src/loaders/loaders.ts">
+  import DataLoader from 'dataloader';
+  import { Post } from '../posts/post.entity.js';
+  import { PostsService } from '../posts/posts.service.js';
+  import { User } from '../users/user.entity.js';
+  import { UsersService } from '../users/users.service.js';
+
+  /**
+   * Create a fresh set of loaders. Call this ONCE PER REQUEST so the
+   * cache never leaks data between users or goes stale.
+   */
+  export function createLoaders(usersService: UsersService, postsService: PostsService) {
+    return {
+      userById: new DataLoader<string, User | null>(async (ids) => {
+        const users = await usersService.findByIds(ids);
+        const byId = new Map(users.map((u) => [u.id, u]));
+        // RULE: return results in the SAME ORDER and SAME LENGTH as `ids`
+        return ids.map((id) => byId.get(id) ?? null);
+      }),
+
+      postsByAuthorId: new DataLoader<string, Post[]>(async (authorIds) => {
+        const posts = await postsService.findByAuthorIds(authorIds);
+        const grouped = new Map<string, Post[]>();
+        for (const post of posts) {
+          const list = grouped.get(post.authorId) ?? [];
+          list.push(post);
+          grouped.set(post.authorId, list);
+        }
+        return authorIds.map((id) => grouped.get(id) ?? []);
+      }),
+    };
+  }
+
+  export type Loaders = ReturnType<typeof createLoaders>;
+</script>
+<div class="callout danger">
+  <strong class="title">The one rule of batch functions</strong>
+  <p>The returned array must have <strong>the same length and order</strong> as the keys array. Databases don't return rows in the order you asked for, so always map results back by key, as above.</p>
+</div>
+
+<h3>A typed GraphQL context</h3>
+<script type="text/x-code" data-lang="ts" data-file="src/common/gql-context.ts">
+  import type { Request } from 'express';
+  import type { Loaders } from '../loaders/loaders.js';
+
+  export interface GqlContext {
+    req: Request;
+    loaders: Loaders;
+  }
+</script>
+
+<h3>Build the loaders for every request</h3>
+<p>Switch <code>GraphQLModule.forRoot</code> to <code>forRootAsync</code> so the config can inject our services, and create new loaders inside <code>context</code>. That function runs once per request. Also add <code>UsersModule</code> to the imports:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts">
+  import { Module } from '@nestjs/common';
+  import { GraphQLModule } from '@nestjs/graphql';
+  import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
+  import { ApolloServerPluginLandingPageLocalDefault } from '@apollo/server/plugin/landingPage/default';
+  import { TypeOrmModule } from '@nestjs/typeorm';
+  import type { Request } from 'express';
+  import { join } from 'path';
+  import { AppController } from './app.controller.js';
+  import { AppService } from './app.service.js';
+  import { AppResolver } from './app.resolver.js';
+  import { createLoaders } from './loaders/loaders.js';
+  import { PostsModule } from './posts/posts.module.js';
+  import { PostsService } from './posts/posts.service.js';
+  import { UsersModule } from './users/users.module.js';
+  import { UsersService } from './users/users.service.js';
+
+  @Module({
+    imports: [
+      TypeOrmModule.forRoot({
+        type: 'better-sqlite3',
+        database: 'db.sqlite',
+        autoLoadEntities: true,
+        synchronize: true,
+        logging: true,
+      }),
+      GraphQLModule.forRootAsync<ApolloDriverConfig>({
+        driver: ApolloDriver,
+        imports: [UsersModule, PostsModule],
+        inject: [UsersService, PostsService],
+        useFactory: (usersService: UsersService, postsService: PostsService) => ({
+          autoSchemaFile: join(process.cwd(), 'src/schema.gql'),
+          sortSchema: true,
+          playground: false,
+          plugins: [ApolloServerPluginLandingPageLocalDefault()],
+          // runs on EVERY request → fresh loaders each time
+          context: ({ req }: { req: Request }) => ({
+            req,
+            loaders: createLoaders(usersService, postsService),
+          }),
+        }),
+      }),
+      UsersModule,
+      PostsModule,
+    ],
+    controllers: [AppController],
+    providers: [AppService, AppResolver],
+  })
+  export class AppModule {}
+</script>
+
+<h3>Use the loaders in field resolvers</h3>
+<p>Replace the naive <code>author</code> field. <code>PostsResolver</code> no longer needs <code>UsersService</code>, so you can remove it from the constructor:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts (author field)">
+  import { Context } from '@nestjs/graphql';
+  import type { GqlContext } from '../common/gql-context.js';
+
+    @ResolveField(() => User)
+    author(@Parent() post: Post, @Context() { loaders }: GqlContext): Promise<User | null> {
+      return loaders.userById.load(post.authorId);
+    }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/user-posts.resolver.ts">
+  import { Context, Parent, ResolveField, Resolver } from '@nestjs/graphql';
+  import type { GqlContext } from '../common/gql-context.js';
+  import { User } from '../users/user.entity.js';
+  import { Post } from './post.entity.js';
+
+  @Resolver(() => User)
+  export class UserPostsResolver {
+    @ResolveField(() => [Post])
+    posts(@Parent() user: User, @Context() { loaders }: GqlContext): Promise<Post[]> {
+      return loaders.postsByAuthorId.load(user.id);
+    }
+  }
+</script>
+<div class="callout warn">
+  <strong class="title">Why <code>import type</code>?</strong>
+  <p>Nest's TypeScript config uses <code>isolatedModules</code> together with decorator metadata. If an <em>interface</em> is used as the type of a decorated parameter, it must be imported with <code>import type</code>, or you get error TS1272. Classes like <code>Post</code> can be imported normally.</p>
+</div>
+
+<h3>Count the queries again</h3>
+<p>Run the same <code>Graph</code> query. However many posts you have, you'll now see about <strong>three</strong> queries: posts, then one batched users query, then one batched posts-by-author query. 🎉</p>
+<script type="text/x-code" data-lang="text" data-file="Terminal output (simplified)">
+  query: SELECT ... FROM "posts" ORDER BY "createdAt" DESC
+  query: SELECT ... FROM "users" WHERE "id" IN (?, ?)
+  query: SELECT ... FROM "posts" WHERE "authorId" IN (?, ?) ORDER BY ...
+</script>
+<p>Set <code>logging</code> back to <code>false</code> when you're done, unless you like a noisy terminal.</p>
+
+<h2>Why not just JOIN?</h2>
+<p>You could load posts with <code>relations: ['author']</code> to join users every time. But then every <code>posts</code> query pays for the join even when the client didn't ask for <code>author</code>, and deeply nested queries turn into huge joins. Field resolvers plus DataLoader do exactly as much work as each query needs. Joins are still a fine optimization for hot paths you've measured.</p>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a <code>postCount: Int!</code> field to <code>User</code> without loading all posts</summary>
+<p>Add a loader that runs one grouped <code>COUNT</code> query:</p>
+<script type="text/x-code" data-lang="ts" data-file="posts.service.ts">
+  async countByAuthorIds(authorIds: readonly string[]): Promise<Map<string, number>> {
+    const rows = await this.postsRepo
+      .createQueryBuilder('post')
+      .select('post.authorId', 'authorId')
+      .addSelect('COUNT(*)', 'count')
+      .where('post.authorId IN (:...ids)', { ids: [...authorIds] })
+      .groupBy('post.authorId')
+      .getRawMany<{ authorId: string; count: string }>();
+    return new Map(rows.map((r) => [r.authorId, Number(r.count)]));
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="loaders.ts (add to the returned object)">
+  postCountByAuthorId: new DataLoader<string, number>(async (ids) => {
+    const counts = await postsService.countByAuthorIds(ids);
+    return ids.map((id) => counts.get(id) ?? 0);
+  }),
+</script>
+<script type="text/x-code" data-lang="ts" data-file="user-posts.resolver.ts">
+  @ResolveField(() => Int)
+  postCount(@Parent() user: User, @Context() { loaders }: GqlContext): Promise<number> {
+    return loaders.postCountByAuthorId.load(user.id);
+  }
+  // import Int from '@nestjs/graphql'
+</script>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why must loaders be created per request, not once as singletons?</summary>
+<p>DataLoader caches every result. A singleton would serve stale data forever and could leak one user's data to another. Per-request loaders batch within a request and then get thrown away.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why is <code>User.posts</code> resolved in the posts module?</summary>
+<p>To avoid circular module imports: PostsModule already depends on users, so the posts module owns everything that connects the two. It's also the natural owner of post queries.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

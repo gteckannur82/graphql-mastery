@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>7. Database with TypeORM · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="07-database">
+<main><article>
+
+<p class="eyebrow">Chapter 7</p>
+<h1>Database with TypeORM</h1>
+<p class="lead">Replace the in-memory array with a real database. We use TypeORM with SQLite: no server to install, just a file. The same code runs on Postgres later (Chapter 21).</p>
+<div class="chapter-meta"><span>⏱ 30 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>How to connect NestJS to a database with <code>@nestjs/typeorm</code></li>
+    <li>How one class can be both a GraphQL type and a database entity</li>
+    <li>Repositories and async resolvers</li>
+    <li><code>synchronize</code> vs migrations, and how to watch the SQL</li>
+  </ul>
+</div>
+
+<h2>1. Install</h2>
+<script type="text/x-code" data-lang="bash">
+  npm i @nestjs/typeorm typeorm better-sqlite3
+</script>
+<p><code>better-sqlite3</code> is a native module: its install script downloads a prebuilt binary for your OS. If npm printed <em>install scripts blocked … better-sqlite3</em>, approve it once. Otherwise the server crashes at startup with "Could not locate the bindings file":</p>
+<script type="text/x-code" data-lang="bash">
+  npm install-scripts approve better-sqlite3
+  npm rebuild better-sqlite3
+</script>
+<div class="callout warn">
+  <strong class="title">If <code>better-sqlite3</code> fails to install</strong>
+  <p>It's a native module. Prebuilt binaries exist for current Node LTS versions on Windows, macOS and Linux. If npm tries to compile it and fails, switch to a <strong>Node LTS</strong> version (22 or 20) and reinstall. As a last resort, install the "Desktop development with C++" workload from the Visual Studio Build Tools.</p>
+</div>
+
+<h2>2. Connect the database</h2>
+<p>Add <code>TypeOrmModule.forRoot</code> to the imports of <code>AppModule</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts">
+  import { Module } from '@nestjs/common';
+  import { GraphQLModule } from '@nestjs/graphql';
+  import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
+  import { ApolloServerPluginLandingPageLocalDefault } from '@apollo/server/plugin/landingPage/default';
+  import { TypeOrmModule } from '@nestjs/typeorm';
+  import { join } from 'path';
+  import { AppController } from './app.controller.js';
+  import { AppService } from './app.service.js';
+  import { AppResolver } from './app.resolver.js';
+  import { PostsModule } from './posts/posts.module.js';
+
+  @Module({
+    imports: [
+      TypeOrmModule.forRoot({
+        type: 'better-sqlite3',
+        database: 'db.sqlite',      // file created in server/
+        autoLoadEntities: true,     // pick up entities registered with forFeature()
+        synchronize: true,          // auto-create tables (DEV ONLY, see below)
+        logging: false,             // set to true to print every SQL query
+      }),
+      GraphQLModule.forRoot<ApolloDriverConfig>({
+        driver: ApolloDriver,
+        autoSchemaFile: join(process.cwd(), 'src/schema.gql'),
+        sortSchema: true,
+        playground: false,
+        plugins: [ApolloServerPluginLandingPageLocalDefault()],
+      }),
+      PostsModule,
+    ],
+    controllers: [AppController],
+    providers: [AppService, AppResolver],
+  })
+  export class AppModule {}
+</script>
+<p>The <code>*.sqlite</code> line in the <code>.gitignore</code> from Chapter 3 already keeps the database file out of git.</p>
+
+<h2>3. Make Post an entity</h2>
+<p>Stack TypeORM decorators on top of the GraphQL ones. One class, two jobs:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/post.entity.ts">
+  import { Field, ID, Int, ObjectType } from '@nestjs/graphql';
+  import {
+    Column,
+    CreateDateColumn,
+    Entity,
+    PrimaryGeneratedColumn,
+    UpdateDateColumn,
+  } from 'typeorm';
+  import { PostStatus } from './post-status.enum.js';
+
+  @Entity('posts')                       // database table
+  @ObjectType({ description: 'A blog post' }) // GraphQL type
+  export class Post {
+    @PrimaryGeneratedColumn('uuid')
+    @Field(() => ID)
+    id: string;
+
+    @Column({ length: 120 })
+    @Field()
+    title: string;
+
+    @Column('text')
+    @Field()
+    content: string;
+
+    @Column({ type: 'simple-enum', enum: PostStatus, default: PostStatus.DRAFT })
+    @Field(() => PostStatus)
+    status: PostStatus;
+
+    @Column({ default: 0 })
+    @Field(() => Int)
+    views: number;
+
+    // nullable columns: spell out both types, because `string | null`
+    // can't be inferred from TypeScript metadata
+    @Column({ type: 'varchar', nullable: true })
+    @Field(() => String, { nullable: true, description: 'Optional cover image URL' })
+    coverUrl?: string | null;
+
+    @CreateDateColumn()
+    @Field()
+    createdAt: Date;
+
+    @UpdateDateColumn()
+    @Field()
+    updatedAt: Date;
+  }
+</script>
+<div class="callout tip">
+  <strong class="title">Should entity and GraphQL type be the same class?</strong>
+  <p>For most apps, yes. It's less code and the types can't drift. Split them when the API shape really differs from the table (e.g. the API hides or renames lots of columns), or in strict layered architectures. You can always split later.</p>
+</div>
+
+<h2>4. Register the entity in its module</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.module.ts">
+  import { Module } from '@nestjs/common';
+  import { TypeOrmModule } from '@nestjs/typeorm';
+  import { Post } from './post.entity.js';
+  import { PostsResolver } from './posts.resolver.js';
+  import { PostsService } from './posts.service.js';
+
+  @Module({
+    imports: [TypeOrmModule.forFeature([Post])], // provides Repository<Post>
+    providers: [PostsResolver, PostsService],
+    exports: [PostsService],
+  })
+  export class PostsModule {}
+</script>
+
+<h2>5. Rewrite the service with a repository</h2>
+<p>Replace the whole file. The array is gone and every method is now <code>async</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.service.ts">
+  import { Injectable, NotFoundException } from '@nestjs/common';
+  import { InjectRepository } from '@nestjs/typeorm';
+  import { Repository } from 'typeorm';
+  import { definedOnly } from '../common/utils/defined-only.js';
+  import { CreatePostInput } from './dto/create-post.input.js';
+  import { UpdatePostInput } from './dto/update-post.input.js';
+  import { Post } from './post.entity.js';
+  import { PostStatus } from './post-status.enum.js';
+
+  @Injectable()
+  export class PostsService {
+    constructor(
+      @InjectRepository(Post)
+      private readonly postsRepo: Repository<Post>,
+    ) {}
+
+    findAll(status?: PostStatus): Promise<Post[]> {
+      return this.postsRepo.find({
+        where: status ? { status } : {},
+        order: { createdAt: 'DESC' },
+      });
+    }
+
+    findOne(id: string): Promise<Post | null> {
+      return this.postsRepo.findOneBy({ id });
+    }
+
+    async findOneOrFail(id: string): Promise<Post> {
+      const post = await this.findOne(id);
+      if (!post) throw new NotFoundException(`Post ${id} not found`);
+      return post;
+    }
+
+    create(input: CreatePostInput): Promise<Post> {
+      const post = this.postsRepo.create({
+        ...input,
+        status: input.status ?? PostStatus.DRAFT,
+      });
+      return this.postsRepo.save(post);
+    }
+
+    async update(id: string, input: UpdatePostInput): Promise<Post> {
+      const post = await this.findOneOrFail(id);
+      Object.assign(post, definedOnly(input));
+      return this.postsRepo.save(post);
+    }
+
+    async remove(id: string): Promise<boolean> {
+      const result = await this.postsRepo.delete(id);
+      return (result.affected ?? 0) > 0;
+    }
+  }
+</script>
+
+<h2>6. Make the resolver async</h2>
+<p>Only the return types change. GraphQL awaits promises for you:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts">
+  import { Args, ID, Int, Mutation, Parent, Query, ResolveField, Resolver } from '@nestjs/graphql';
+  import { CreatePostInput } from './dto/create-post.input.js';
+  import { UpdatePostInput } from './dto/update-post.input.js';
+  import { Post } from './post.entity.js';
+  import { PostStatus } from './post-status.enum.js';
+  import { PostsService } from './posts.service.js';
+
+  @Resolver(() => Post)
+  export class PostsResolver {
+    constructor(private readonly postsService: PostsService) {}
+
+    @Query(() => [Post], { name: 'posts' })
+    findAll(
+      @Args('status', { type: () => PostStatus, nullable: true }) status?: PostStatus,
+    ): Promise<Post[]> {
+      return this.postsService.findAll(status);
+    }
+
+    @Query(() => Post, { name: 'post', nullable: true })
+    findOne(@Args('id', { type: () => ID }) id: string): Promise<Post | null> {
+      return this.postsService.findOne(id);
+    }
+
+    @Mutation(() => Post)
+    createPost(@Args('input') input: CreatePostInput): Promise<Post> {
+      return this.postsService.create(input);
+    }
+
+    @Mutation(() => Post)
+    updatePost(
+      @Args('id', { type: () => ID }) id: string,
+      @Args('input') input: UpdatePostInput,
+    ): Promise<Post> {
+      return this.postsService.update(id, input);
+    }
+
+    @Mutation(() => Boolean)
+    deletePost(@Args('id', { type: () => ID }) id: string): Promise<boolean> {
+      return this.postsService.remove(id);
+    }
+
+    @ResolveField(() => String)
+    excerpt(
+      @Parent() post: Post,
+      @Args('length', { type: () => Int, defaultValue: 40 }) length: number,
+    ): string {
+      return post.content.length > length
+        ? post.content.slice(0, length).trimEnd() + '…'
+        : post.content;
+    }
+
+    @ResolveField(() => Int)
+    readingTimeMinutes(@Parent() post: Post): number {
+      return Math.max(1, Math.round(post.content.split(/\s+/).length / 200));
+    }
+  }
+</script>
+
+<h2>7. Try it, then restart and try again</h2>
+<p>Create a couple of posts with the <code>createPost</code> mutation from Chapter 6, then run:</p>
+<script type="text/x-code" data-lang="graphql">
+  query { posts { id title status createdAt updatedAt } }
+</script>
+<p>Stop the server (<kbd>Ctrl</kbd>+<kbd>C</kbd>) and start it again. The posts are still there. They live in <code>server/db.sqlite</code> now.</p>
+<div class="callout tip">
+  <strong class="title">Look inside the database</strong>
+  <p>Install the VS Code extension <strong>SQLite Viewer</strong> and click <code>db.sqlite</code> to browse tables. Or set <code>logging: true</code> in <code>TypeOrmModule.forRoot</code> to print every SQL statement in your terminal. You'll need that in the next chapter.</p>
+</div>
+
+<h2>8. <code>synchronize</code> vs migrations</h2>
+<p><code>synchronize: true</code> compares your entities with the database on every start and alters tables to match. That's great while learning, and <strong>dangerous in production</strong>: renaming a column can drop it, along with its data.</p>
+<table>
+  <thead><tr><th></th><th>synchronize</th><th>Migrations</th></tr></thead>
+  <tbody>
+    <tr><td>How</td><td>Automatic on startup</td><td>Versioned SQL files you generate, review and run</td></tr>
+    <tr><td>Use in</td><td>Local development</td><td>Staging and production</td></tr>
+    <tr><td>Data safety</td><td>Can lose data</td><td>Explicit and reviewable</td></tr>
+  </tbody>
+</table>
+<p>Chapter 21 switches to migrations. Until then, if you change an entity in a way SQLite can't apply (e.g. adding a required column to a table that has rows), just <strong>delete <code>db.sqlite</code></strong> and restart.</p>
+
+<h2>Repository cheat-sheet</h2>
+<script type="text/x-code" data-lang="ts" data-file="TypeORM repository API">
+  repo.find({ where: { status }, order: { createdAt: 'DESC' }, skip: 0, take: 10 });
+  repo.findOneBy({ id });
+  repo.findBy({ id: In(ids) });                // import { In } from 'typeorm'
+  repo.count({ where: { status } });
+  repo.findAndCount({ where, take, skip });    // [rows, total]
+  repo.create({ ...data });                    // build an entity (not saved)
+  repo.save(entity);                           // insert or update
+  repo.update(id, { title: 'New' });           // UPDATE without loading
+  repo.delete(id);                             // DELETE → { affected }
+  repo.increment({ id }, 'views', 1);
+  repo.createQueryBuilder('post').where('post.title LIKE :q', { q: '%graph%' }).getMany();
+</script>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Implement <code>incrementViews(id: ID!): Post!</code> using <code>repo.increment</code></summary>
+<script type="text/x-code" data-lang="ts" data-file="posts.service.ts">
+  async incrementViews(id: string): Promise<Post> {
+    await this.findOneOrFail(id);
+    await this.postsRepo.increment({ id }, 'views', 1);
+    return this.findOneOrFail(id);
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="posts.resolver.ts">
+  @Mutation(() => Post)
+  incrementViews(@Args('id', { type: () => ID }) id: string): Promise<Post> {
+    return this.postsService.incrementViews(id);
+  }
+</script>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Make <code>post(id)</code> throw a NOT_FOUND error instead of returning null. Should you?</summary>
+<p>Use <code>findOneOrFail</code> in the resolver and change the field to non-null. It works, but returning <code>null</code> for "not found" on a single lookup is the more common GraphQL convention. It isn't really an error, and partial results stay clean. Choose one convention and use it everywhere.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> What does <code>autoLoadEntities: true</code> do?</summary>
+<p>Every entity registered via <code>TypeOrmModule.forFeature([...])</code> in any module is automatically added to the connection, so you don't maintain a global <code>entities</code> list.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why did the resolver barely change when we added a database?</summary>
+<p>Resolvers can return promises, and the service hides the data source. That separation (resolver = API shape, service = data logic) is what makes swapping storage cheap.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

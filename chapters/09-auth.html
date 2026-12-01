@@ -1,0 +1,532 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>9. Authentication &amp; Authorization · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="09-auth">
+<main><article>
+
+<p class="eyebrow">Chapter 9</p>
+<h1>Authentication &amp; Authorization</h1>
+<p class="lead">Add sign-up and login with hashed passwords and JWTs, protect resolvers with guards, read the current user with a custom decorator, and restrict actions by role and ownership.</p>
+<div class="chapter-meta"><span>⏱ 55 min</span><span>🛠 Hands-on</span><span>⭐ Core concept</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>The difference between authentication (who are you?) and authorization (what may you do?)</li>
+    <li>Hashing passwords with bcrypt and issuing JWTs with <code>@nestjs/jwt</code></li>
+    <li>Writing a GraphQL-aware guard with <code>GqlExecutionContext</code></li>
+    <li>A <code>@CurrentUser()</code> param decorator and a <code>@Roles()</code> guard</li>
+    <li>Ownership checks in services, and seeding an admin user</li>
+  </ul>
+</div>
+
+<h2>How auth works in GraphQL</h2>
+<p>GraphQL has no built-in auth. It rides on HTTP like everything else:</p>
+<ol>
+  <li>The client calls the <code>login</code> mutation and receives a signed <strong>JWT</strong> (access token).</li>
+  <li>On every later request the client sends <code>Authorization: Bearer &lt;token&gt;</code>.</li>
+  <li>A <strong>guard</strong> runs before protected resolvers, verifies the token and attaches the user to the request.</li>
+  <li>Resolvers read the user from the context and decide what's allowed.</li>
+</ol>
+
+<h2>1. Install and reset the database</h2>
+<script type="text/x-code" data-lang="bash">
+  npm i @nestjs/jwt bcryptjs
+  # we're adding a required password column → start fresh
+  rm db.sqlite          # PowerShell: Remove-Item db.sqlite
+</script>
+
+<h2>2. Add a password to User</h2>
+<p>Add this column to <code>src/users/user.entity.ts</code>. Note: <strong>no <code>@Field()</code></strong>, so it can never be queried through GraphQL.</p>
+<script type="text/x-code" data-lang="ts" data-file="src/users/user.entity.ts (addition)">
+    @Column()
+    password: string; // bcrypt hash, never exposed (no @Field)
+</script>
+
+<h2>3. Users service: store hashed users</h2>
+<p>Delete <code>src/users/dto/create-user.input.ts</code> and the <code>createUser</code> mutation in <code>UsersResolver</code>. Registration moves to the auth module. Change <code>UsersService.create</code> to:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.service.ts (replace create)">
+  import { Role } from './role.enum.js';
+
+    async create(data: { email: string; name: string; password: string; role?: Role }): Promise<User> {
+      const exists = await this.usersRepo.existsBy({ email: data.email });
+      if (exists) throw new ConflictException('Email already in use');
+      return this.usersRepo.save(this.usersRepo.create(data));
+    }
+</script>
+
+<h2>4. The JWT payload and context type</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/auth/jwt-payload.ts">
+  import type { Role } from '../users/role.enum.js';
+
+  /** What we put inside the token */
+  export interface JwtPayload {
+    sub: string;   // user id ("subject")
+    email: string;
+    role: Role;
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/common/gql-context.ts">
+  import type { Request } from 'express';
+  import type { JwtPayload } from '../auth/jwt-payload.js';
+  import type { Loaders } from '../loaders/loaders.js';
+
+  export interface GqlContext {
+    req: Request & { user?: JwtPayload };
+    loaders: Loaders;
+  }
+</script>
+
+<h2>5. Auth DTOs</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/auth/dto/register.input.ts">
+  import { Field, InputType } from '@nestjs/graphql';
+  import { IsEmail, IsString, Length, MinLength } from 'class-validator';
+
+  @InputType()
+  export class RegisterInput {
+    @Field()
+    @IsEmail()
+    email: string;
+
+    @Field()
+    @IsString()
+    @Length(2, 50)
+    name: string;
+
+    @Field()
+    @IsString()
+    @MinLength(8)
+    password: string;
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/auth/dto/login.input.ts">
+  import { Field, InputType } from '@nestjs/graphql';
+  import { IsEmail, IsString } from 'class-validator';
+
+  @InputType()
+  export class LoginInput {
+    @Field()
+    @IsEmail()
+    email: string;
+
+    @Field()
+    @IsString()
+    password: string;
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/auth/dto/auth-payload.ts">
+  import { Field, ObjectType } from '@nestjs/graphql';
+  import { User } from '../../users/user.entity.js';
+
+  @ObjectType()
+  export class AuthPayload {
+    @Field()
+    accessToken: string;
+
+    @Field(() => User)
+    user: User;
+  }
+</script>
+
+<h2>6. Auth service</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/auth/auth.service.ts">
+  import { Injectable, UnauthorizedException } from '@nestjs/common';
+  import { JwtService } from '@nestjs/jwt';
+  import bcrypt from 'bcryptjs';
+  import { User } from '../users/user.entity.js';
+  import { UsersService } from '../users/users.service.js';
+  import { AuthPayload } from './dto/auth-payload.js';
+  import { LoginInput } from './dto/login.input.js';
+  import { RegisterInput } from './dto/register.input.js';
+  import type { JwtPayload } from './jwt-payload.js';
+
+  @Injectable()
+  export class AuthService {
+    constructor(
+      private readonly usersService: UsersService,
+      private readonly jwtService: JwtService,
+    ) {}
+
+    async register(input: RegisterInput): Promise<AuthPayload> {
+      const password = await bcrypt.hash(input.password, 10);
+      const user = await this.usersService.create({ ...input, password });
+      return this.buildPayload(user);
+    }
+
+    async login(input: LoginInput): Promise<AuthPayload> {
+      const user = await this.usersService.findByEmail(input.email);
+      const ok = user ? await bcrypt.compare(input.password, user.password) : false;
+      // same message for "no user" and "wrong password", so we don't leak which emails exist
+      if (!user || !ok) throw new UnauthorizedException('Invalid email or password');
+      return this.buildPayload(user);
+    }
+
+    private async buildPayload(user: User): Promise<AuthPayload> {
+      const payload: JwtPayload = { sub: user.id, email: user.email, role: user.role };
+      return { accessToken: await this.jwtService.signAsync(payload), user };
+    }
+  }
+</script>
+
+<h2>7. The auth guard</h2>
+<p>Nest guards receive an <code>ExecutionContext</code> built for HTTP. For GraphQL we convert it with <code>GqlExecutionContext</code> to get at our context object, and from there the request:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/common/guards/gql-auth.guard.ts">
+  import { CanActivate, ExecutionContext, Injectable, UnauthorizedException } from '@nestjs/common';
+  import { GqlExecutionContext } from '@nestjs/graphql';
+  import { JwtService } from '@nestjs/jwt';
+  import type { JwtPayload } from '../../auth/jwt-payload.js';
+  import type { GqlContext } from '../gql-context.js';
+
+  @Injectable()
+  export class GqlAuthGuard implements CanActivate {
+    constructor(private readonly jwtService: JwtService) {}
+
+    async canActivate(context: ExecutionContext): Promise<boolean> {
+      const { req } = GqlExecutionContext.create(context).getContext<GqlContext>();
+      const [type, token] = (req?.headers?.authorization ?? '').split(' ');
+
+      if (type !== 'Bearer' || !token) {
+        throw new UnauthorizedException('Missing bearer token');
+      }
+      try {
+        req.user = await this.jwtService.verifyAsync<JwtPayload>(token);
+        return true;
+      } catch {
+        throw new UnauthorizedException('Invalid or expired token');
+      }
+    }
+  }
+</script>
+
+<h2>8. <code>@CurrentUser()</code> and <code>@Roles()</code></h2>
+<script type="text/x-code" data-lang="ts" data-file="src/common/decorators/current-user.decorator.ts">
+  import { createParamDecorator, ExecutionContext } from '@nestjs/common';
+  import { GqlExecutionContext } from '@nestjs/graphql';
+  import type { GqlContext } from '../gql-context.js';
+
+  /** Injects the JWT payload set by GqlAuthGuard */
+  export const CurrentUser = createParamDecorator(
+    (_data: unknown, context: ExecutionContext) =>
+      GqlExecutionContext.create(context).getContext<GqlContext>().req.user,
+  );
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/common/decorators/roles.decorator.ts">
+  import { SetMetadata } from '@nestjs/common';
+  import { Role } from '../../users/role.enum.js';
+
+  export const ROLES_KEY = 'roles';
+  export const Roles = (...roles: Role[]) => SetMetadata(ROLES_KEY, roles);
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/common/guards/roles.guard.ts">
+  import { CanActivate, ExecutionContext, ForbiddenException, Injectable } from '@nestjs/common';
+  import { Reflector } from '@nestjs/core';
+  import { GqlExecutionContext } from '@nestjs/graphql';
+  import { Role } from '../../users/role.enum.js';
+  import { ROLES_KEY } from '../decorators/roles.decorator.js';
+  import type { GqlContext } from '../gql-context.js';
+
+  /** Use AFTER GqlAuthGuard: @UseGuards(GqlAuthGuard, RolesGuard) */
+  @Injectable()
+  export class RolesGuard implements CanActivate {
+    constructor(private readonly reflector: Reflector) {}
+
+    canActivate(context: ExecutionContext): boolean {
+      const required = this.reflector.getAllAndOverride<Role[] | undefined>(ROLES_KEY, [
+        context.getHandler(),
+        context.getClass(),
+      ]);
+      if (!required || required.length === 0) return true;
+
+      const user = GqlExecutionContext.create(context).getContext<GqlContext>().req.user;
+      if (!user || !required.includes(user.role)) {
+        throw new ForbiddenException('You do not have permission to do this');
+      }
+      return true;
+    }
+  }
+</script>
+
+<h2>9. Auth resolver and module</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/auth/auth.resolver.ts">
+  import { UseGuards } from '@nestjs/common';
+  import { Args, Mutation, Query, Resolver } from '@nestjs/graphql';
+  import { CurrentUser } from '../common/decorators/current-user.decorator.js';
+  import { GqlAuthGuard } from '../common/guards/gql-auth.guard.js';
+  import { User } from '../users/user.entity.js';
+  import { UsersService } from '../users/users.service.js';
+  import { AuthService } from './auth.service.js';
+  import { AuthPayload } from './dto/auth-payload.js';
+  import { LoginInput } from './dto/login.input.js';
+  import { RegisterInput } from './dto/register.input.js';
+  import type { JwtPayload } from './jwt-payload.js';
+
+  @Resolver()
+  export class AuthResolver {
+    constructor(
+      private readonly authService: AuthService,
+      private readonly usersService: UsersService,
+    ) {}
+
+    @Mutation(() => AuthPayload)
+    register(@Args('input') input: RegisterInput): Promise<AuthPayload> {
+      return this.authService.register(input);
+    }
+
+    @Mutation(() => AuthPayload)
+    login(@Args('input') input: LoginInput): Promise<AuthPayload> {
+      return this.authService.login(input);
+    }
+
+    @Query(() => User, { nullable: true, description: 'The logged-in user' })
+    @UseGuards(GqlAuthGuard)
+    me(@CurrentUser() user: JwtPayload): Promise<User | null> {
+      return this.usersService.findOne(user.sub);
+    }
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/auth/auth.module.ts">
+  import { Module } from '@nestjs/common';
+  import { JwtModule } from '@nestjs/jwt';
+  import { UsersModule } from '../users/users.module.js';
+  import { AuthResolver } from './auth.resolver.js';
+  import { AuthService } from './auth.service.js';
+
+  @Module({
+    imports: [
+      UsersModule,
+      JwtModule.register({
+        global: true, // JwtService available everywhere (our guard needs it)
+        secret: process.env.JWT_SECRET ?? 'dev-secret-change-me',
+        signOptions: { expiresIn: '7d' },
+      }),
+    ],
+    providers: [AuthService, AuthResolver],
+  })
+  export class AuthModule {}
+</script>
+<p>Add <code>AuthModule</code> to <code>AppModule</code>'s <code>imports</code> array (next to <code>UsersModule</code> and <code>PostsModule</code>).</p>
+<div class="callout danger">
+  <strong class="title">Secrets</strong>
+  <p>The fallback secret is for local learning only. Chapter 21 moves it into a <code>.env</code> file loaded by <code>@nestjs/config</code>. Never commit real secrets.</p>
+</div>
+
+<h2>10. Protect the posts resolver</h2>
+<p>First, the service: pass the current user in and check ownership. Replace <code>update</code> and <code>remove</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.service.ts (changes)">
+  import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+  import type { JwtPayload } from '../auth/jwt-payload.js';
+  import { Role } from '../users/role.enum.js';
+
+    async update(id: string, input: UpdatePostInput, user: JwtPayload): Promise<Post> {
+      const post = await this.findOneOrFail(id);
+      this.assertCanEdit(post, user);
+      Object.assign(post, definedOnly(input));
+      return this.postsRepo.save(post);
+    }
+
+    async remove(id: string, user: JwtPayload): Promise<boolean> {
+      const post = await this.findOneOrFail(id);
+      this.assertCanEdit(post, user);
+      await this.postsRepo.delete(post.id);
+      return true;
+    }
+
+    private assertCanEdit(post: Post, user: JwtPayload): void {
+      if (post.authorId !== user.sub && user.role !== Role.ADMIN) {
+        throw new ForbiddenException('You can only modify your own posts');
+      }
+    }
+</script>
+<p>Then the resolver mutations (the <code>authorId</code> argument from Chapter 8 is gone):</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts (mutations)">
+  import { UseGuards } from '@nestjs/common';
+  import type { JwtPayload } from '../auth/jwt-payload.js';
+  import { CurrentUser } from '../common/decorators/current-user.decorator.js';
+  import { GqlAuthGuard } from '../common/guards/gql-auth.guard.js';
+
+    @Mutation(() => Post)
+    @UseGuards(GqlAuthGuard)
+    createPost(
+      @Args('input') input: CreatePostInput,
+      @CurrentUser() user: JwtPayload,
+    ): Promise<Post> {
+      return this.postsService.create(input, user.sub);
+    }
+
+    @Mutation(() => Post)
+    @UseGuards(GqlAuthGuard)
+    updatePost(
+      @Args('id', { type: () => ID }) id: string,
+      @Args('input') input: UpdatePostInput,
+      @CurrentUser() user: JwtPayload,
+    ): Promise<Post> {
+      return this.postsService.update(id, input, user);
+    }
+
+    @Mutation(() => Boolean)
+    @UseGuards(GqlAuthGuard)
+    deletePost(
+      @Args('id', { type: () => ID }) id: string,
+      @CurrentUser() user: JwtPayload,
+    ): Promise<boolean> {
+      return this.postsService.remove(id, user);
+    }
+</script>
+<p>And make the user list admin-only:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.resolver.ts">
+  import { UseGuards } from '@nestjs/common';
+  import { Args, ID, Query, Resolver } from '@nestjs/graphql';
+  import { Roles } from '../common/decorators/roles.decorator.js';
+  import { GqlAuthGuard } from '../common/guards/gql-auth.guard.js';
+  import { RolesGuard } from '../common/guards/roles.guard.js';
+  import { Role } from './role.enum.js';
+  import { User } from './user.entity.js';
+  import { UsersService } from './users.service.js';
+
+  @Resolver(() => User)
+  export class UsersResolver {
+    constructor(private readonly usersService: UsersService) {}
+
+    @Query(() => [User])
+    @UseGuards(GqlAuthGuard, RolesGuard) // order matters: authenticate, then authorize
+    @Roles(Role.ADMIN)
+    users(): Promise<User[]> {
+      return this.usersService.findAll();
+    }
+
+    @Query(() => User, { nullable: true })
+    user(@Args('id', { type: () => ID }) id: string): Promise<User | null> {
+      return this.usersService.findOne(id);
+    }
+  }
+</script>
+
+<h2>11. Seed an admin and sample data</h2>
+<p>You can't register as an admin through the API, and you shouldn't be able to. Seed one at startup instead. We'll also create 25 posts to paginate in the next chapter:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/seed/seed.service.ts">
+  import { Injectable, Logger, OnApplicationBootstrap } from '@nestjs/common';
+  import bcrypt from 'bcryptjs';
+  import { PostStatus } from '../posts/post-status.enum.js';
+  import { PostsService } from '../posts/posts.service.js';
+  import { Role } from '../users/role.enum.js';
+  import { UsersService } from '../users/users.service.js';
+
+  @Injectable()
+  export class SeedService implements OnApplicationBootstrap {
+    private readonly logger = new Logger(SeedService.name);
+
+    constructor(
+      private readonly usersService: UsersService,
+      private readonly postsService: PostsService,
+    ) {}
+
+    async onApplicationBootstrap(): Promise<void> {
+      if (process.env.NODE_ENV === 'production') return;
+      if (await this.usersService.findByEmail('admin@example.com')) return; // already seeded
+
+      const password = await bcrypt.hash('password123', 10);
+      const admin = await this.usersService.create({
+        email: 'admin@example.com', name: 'Admin', password, role: Role.ADMIN,
+      });
+      const ada = await this.usersService.create({
+        email: 'ada@example.com', name: 'Ada Lovelace', password,
+      });
+
+      const topics = ['Schemas', 'Resolvers', 'DataLoader', 'Subscriptions', 'Caching'];
+      for (let i = 1; i <= 25; i++) {
+        const topic = topics[i % topics.length];
+        await this.postsService.create(
+          {
+            title: `${topic} in practice #${i}`,
+            content: `A hands-on note about ${topic.toLowerCase()} in GraphQL. Entry number ${i} of the DevNotes seed data.`,
+            status: i % 6 === 0 ? PostStatus.DRAFT : PostStatus.PUBLISHED,
+          },
+          i % 2 === 0 ? admin.id : ada.id,
+        );
+      }
+      this.logger.log('Seeded admin@example.com / ada@example.com (password123) and 25 posts');
+    }
+  }
+</script>
+<p>Register it in <code>AppModule</code>'s <code>providers</code>: <code>providers: [AppService, AppResolver, SeedService]</code>. Restart the server. You should see the "Seeded…" log line.</p>
+
+<h2>12. Try the whole flow</h2>
+<ol class="steps">
+  <li><strong>Log in</strong> and copy the token:
+<script type="text/x-code" data-lang="graphql">
+  mutation {
+    login(input: { email: "ada@example.com", password: "password123" }) {
+      accessToken
+      user { id name role }
+    }
+  }
+</script></li>
+  <li><strong>Add a header.</strong> In Sandbox open the <em>Headers</em> tab below the operation and add <code>Authorization</code> with the value <code>Bearer eyJhbGciOi…</code> (your token).</li>
+  <li><strong>Ask who you are:</strong>
+<script type="text/x-code" data-lang="graphql">
+  query { me { id name email role posts { title } } }
+</script></li>
+  <li><strong>Create a post</strong> as Ada: <code>createPost(input: {…})</code> no longer needs <code>authorId</code>.</li>
+  <li><strong>Hit the walls:</strong> remove the header and run <code>me</code> (→ <code>UNAUTHENTICATED</code>). As Ada, run <code>users</code> (→ <code>FORBIDDEN</code>). Log in as admin and run it again (→ works).</li>
+</ol>
+
+<h2>Where should authorization live?</h2>
+<table>
+  <thead><tr><th>Check</th><th>Best place</th><th>Example</th></tr></thead>
+  <tbody>
+    <tr><td>Is anyone logged in?</td><td>Guard</td><td><code>GqlAuthGuard</code></td></tr>
+    <tr><td>Does the user have a role?</td><td>Guard + metadata</td><td><code>@Roles(Role.ADMIN)</code></td></tr>
+    <tr><td>Does the user own this record?</td><td>Service (needs data)</td><td><code>assertCanEdit()</code></td></tr>
+    <tr><td>May this user see this field?</td><td>Field resolver or field middleware</td><td>Hide <code>email</code> from strangers</td></tr>
+  </tbody>
+</table>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Hide <code>User.email</code> from everyone except the user themselves and admins</summary>
+<p>Remove <code>@Field()</code> from <code>email</code> in the entity and resolve it instead. Because this field isn't guarded, the token may be missing, so decode it softly. Here's a helper you can reuse:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/users/users.resolver.ts (add)">
+  import { Context, Parent, ResolveField } from '@nestjs/graphql';
+  import { JwtService } from '@nestjs/jwt';
+  import type { GqlContext } from '../common/gql-context.js';
+  import type { JwtPayload } from '../auth/jwt-payload.js';
+
+  // add `private readonly jwtService: JwtService` to the constructor
+
+  @ResolveField(() => String, { nullable: true })
+  async email(@Parent() user: User, @Context() { req }: GqlContext): Promise<string | null> {
+    const token = req.headers.authorization?.split(' ')[1];
+    if (!token) return null;
+    try {
+      const me = await this.jwtService.verifyAsync<JwtPayload>(token);
+      return me.sub === user.id || me.role === Role.ADMIN ? user.email : null;
+    } catch {
+      return null;
+    }
+  }
+</script>
+<p>Note that <code>login</code> and <code>register</code> return a user before a token is in the header, so <code>email</code> would be <code>null</code> there. The client already knows its own email, so that's fine.</p>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add <code>changePassword(current: String!, next: String!): Boolean!</code></summary>
+<p>Guard it with <code>GqlAuthGuard</code>, load the user by <code>user.sub</code>, <code>bcrypt.compare</code> the current password, then hash and save the new one. Throw <code>UnauthorizedException</code> on mismatch.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why can't we use the plain Nest <code>AuthGuard</code> pattern with <code>context.switchToHttp().getRequest()</code>?</summary>
+<p>For GraphQL, the execution context's arguments are the resolver arguments (root, args, context, info), not (req, res). <code>GqlExecutionContext.create(context).getContext()</code> returns our GraphQL context, which holds <code>req</code>.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Is a JWT encrypted?</summary>
+<p>No, only <strong>signed</strong>. Anyone can base64-decode and read the payload, but nobody can change it without the secret. Never put secrets or sensitive data in it.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

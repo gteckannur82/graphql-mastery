@@ -1,0 +1,12 @@
+# dependencies & build output
+node_modules/
+dist/
+coverage/
+
+# secrets & local data
+.env
+*.sqlite
+*.log
+
+# local editor / preview config
+/.claude/

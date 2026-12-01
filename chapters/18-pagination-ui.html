@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>18. Pagination &amp; Infinite Lists · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="18-pagination-ui">
+<main><article>
+
+<p class="eyebrow">Chapter 18</p>
+<h1>Pagination &amp; Infinite Lists</h1>
+<p class="lead">Use the server's <code>skip</code>/<code>take</code> pagination from React: a "Load more" button, a debounced search box, and optional infinite scroll. The key piece is a cache <strong>type policy</strong> that merges pages into one list.</p>
+<div class="chapter-meta"><span>⏱ 40 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li><code>fetchMore</code> and why it needs a <code>merge</code> function</li>
+    <li><code>keyArgs</code>: which arguments create separate cached lists</li>
+    <li>Debounced search with variables</li>
+    <li>Infinite scroll with <code>IntersectionObserver</code></li>
+  </ul>
+</div>
+
+<h2>The problem</h2>
+<p>By default Apollo caches each set of arguments separately: <code>posts({"skip":0,"take":10})</code> and <code>posts({"skip":10,"take":10})</code> are two unrelated entries. For "Load more" we want <strong>one growing list per filter</strong>. A field policy tells the cache how to do that.</p>
+
+<h2>1. The type policy</h2>
+<p>Update the cache in <code>client/src/apollo.ts</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/apollo.ts (cache)">
+  type PostsPage = { __typename?: string; items: unknown[]; totalCount: number; hasMore: boolean };
+
+  const cache = new InMemoryCache({
+    typePolicies: {
+      Query: {
+        fields: {
+          posts: {
+            // Lists differ by these args. skip/take are NOT included,
+            // so all pages of the same filter share one cache entry.
+            keyArgs: ['search', 'status', 'authorId'],
+
+            merge(existing: PostsPage | undefined, incoming: PostsPage, { args }) {
+              const skip: number = args?.skip ?? 0;
+              const items = existing ? existing.items.slice(0) : [];
+              // write each incoming item at its absolute position
+              incoming.items.forEach((item, i) => {
+                items[skip + i] = item;
+              });
+              return { ...incoming, items };
+            },
+          },
+        },
+      },
+    },
+  });
+
+  export const client = new ApolloClient({
+    link: ApolloLink.from([errorLink, splitLink]),
+    cache,
+  });
+</script>
+<div class="callout tip">
+  <strong class="title">Why write by position instead of appending?</strong>
+  <p>Writing at <code>skip + i</code> makes the merge <em>idempotent</em>: refetching page 1 overwrites slots 0–9 instead of adding duplicates to the end.</p>
+</div>
+
+<h2>2. A debounce hook</h2>
+<script type="text/x-code" data-lang="ts" data-file="client/src/lib/useDebounced.ts">
+  import { useEffect, useState } from 'react';
+
+  /** Returns `value`, but only after it stopped changing for `delay` ms */
+  export function useDebounced<T>(value: T, delay = 300): T {
+    const [debounced, setDebounced] = useState(value);
+    useEffect(() => {
+      const id = setTimeout(() => setDebounced(value), delay);
+      return () => clearTimeout(id);
+    }, [value, delay]);
+    return debounced;
+  }
+</script>
+
+<h2>3. The paginated list</h2>
+<p>Replace <code>PostList.tsx</code>. It adds a search box, a "Load more" button, and an optional infinite-scroll sentinel:</p>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/components/PostList.tsx">
+  import { useEffect, useRef, useState } from 'react';
+  import { useQuery } from '@apollo/client/react';
+  import { NetworkStatus } from '@apollo/client';
+  import { useAuth } from '../auth/AuthContext';
+  import type { GetPostsQueryVariables } from '../gql/graphql';
+  import { GET_POSTS } from '../graphql/posts';
+  import { errorMessage } from '../lib/errors';
+  import { useDebounced } from '../lib/useDebounced';
+  import { PostCard } from './PostCard';
+
+  const PAGE_SIZE = 10;
+
+  type Props = {
+    variables?: Omit<GetPostsQueryVariables, 'skip' | 'take' | 'search'>;
+    infinite?: boolean;
+  };
+
+  export function PostList({ variables = {}, infinite = false }: Props) {
+    const { user } = useAuth();
+    const [search, setSearch] = useState('');
+    const debouncedSearch = useDebounced(search.trim(), 300);
+
+    const { data, loading, error, fetchMore, networkStatus } = useQuery(GET_POSTS, {
+      variables: { ...variables, take: PAGE_SIZE, skip: 0, search: debouncedSearch || undefined },
+      notifyOnNetworkStatusChange: true, // so `networkStatus` reports fetchMore
+    });
+
+    const items = data?.posts.items ?? [];
+    const hasMore = data?.posts.hasMore ?? false;
+    const loadingMore = networkStatus === NetworkStatus.fetchMore;
+
+    function loadMore() {
+      if (!hasMore || loadingMore) return;
+      // only the changed variable; the rest are reused from the original query
+      void fetchMore({ variables: { skip: items.length } });
+    }
+
+    // Infinite scroll: load more when the sentinel scrolls into view
+    const sentinel = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+      if (!infinite || !sentinel.current) return;
+      const observer = new IntersectionObserver((entries) => {
+        if (entries[0].isIntersecting) loadMore();
+      }, { rootMargin: '200px' });
+      observer.observe(sentinel.current);
+      return () => observer.disconnect();
+    });
+
+    return (
+      <section>
+        <input
+          type="search"
+          placeholder="Search posts…"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          style={{ width: '100%', margin: '8px 0' }}
+        />
+
+        {loading && !data && <p>Loading posts…</p>}
+        {error && <p className="error">{errorMessage(error)}</p>}
+
+        {data && (
+          <p className="muted">
+            Showing {items.length} of {data.posts.totalCount}
+            {debouncedSearch && <> matching “{debouncedSearch}”</>}
+          </p>
+        )}
+
+        {items.map((post) => (
+          <PostCard
+            key={post.id}
+            post={post}
+            canEdit={!!user && (user.id === post.author.id || user.role === 'ADMIN')}
+          />
+        ))}
+
+        {hasMore && !infinite && (
+          <button className="secondary" onClick={loadMore} disabled={loadingMore} style={{ width: '100%' }}>
+            {loadingMore ? 'Loading…' : 'Load more'}
+          </button>
+        )}
+        {infinite && <div ref={sentinel} style={{ height: 1 }} />}
+        {infinite && loadingMore && <p className="muted">Loading more…</p>}
+      </section>
+    );
+  }
+</script>
+<p>Update the pages for the new props (<code>take</code> is now internal):</p>
+<script type="text/x-code" data-lang="tsx" data-file="HomePage.tsx / MyPostsPage.tsx">
+  // HomePage: infinite scroll
+  <PostList infinite />
+
+  // MyPostsPage: load-more button, filtered to the user
+  <PostList variables={{ authorId: user.id }} />
+</script>
+
+<h2>4. Make creating posts merge-safe</h2>
+<p>With merged pages, <code>refetchQueries: ['GetPosts']</code> only refetches page 1 into slots 0–9. The new post pushes the old #10 down, so it can appear twice. Evict the list instead, like the banner from Chapter 16. Change <code>NewPostForm</code>'s mutation options:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/components/NewPostForm.tsx (useMutation options)">
+  const [createPost, { loading, error }] = useMutation(CREATE_POST, {
+    update(cache) {
+      // forget every cached posts list; visible lists refetch from page 1
+      cache.evict({ id: 'ROOT_QUERY', fieldName: 'posts' });
+      cache.gc();
+    },
+  });
+</script>
+
+<h2>5. Try it</h2>
+<ul>
+  <li>Home: scroll down. New pages load before you hit the bottom. Watch the Network tab: <code>skip: 10</code>, <code>skip: 20</code>…</li>
+  <li>Type "loader" into search. One request fires about 300 ms after you stop typing. Clear the search: the full list comes back <strong>instantly</strong> from cache, with all pages you already loaded.</li>
+  <li>My posts: click "Load more" until the button disappears (<code>hasMore: false</code>).</li>
+  <li>Open Apollo DevTools → Cache → <code>ROOT_QUERY</code>. You'll see entries like <code>posts:{"{"}"search":"loader"{"}"}</code>, one per <code>keyArgs</code> combination.</li>
+</ul>
+
+<h2>6. Cursor pagination on the client</h2>
+<p>If your API uses Relay-style connections (<code>first</code>/<code>after</code>, <code>edges</code>, <code>pageInfo</code>), Apollo ships a ready-made policy, so no custom merge is needed:</p>
+<script type="text/x-code" data-lang="ts" data-file="For Relay-style APIs">
+  import { relayStylePagination } from '@apollo/client/utilities';
+
+  new InMemoryCache({
+    typePolicies: {
+      Query: { fields: { postsConnection: relayStylePagination(['search']) } },
+    },
+  });
+
+  // load the next page:
+  fetchMore({ variables: { after: data.postsConnection.pageInfo.endCursor } });
+</script>
+<p>There's also <code>offsetLimitPagination()</code> for fields that return a plain list with <code>offset</code>/<code>limit</code> arguments. Ours returns an object (<code>items</code>, <code>totalCount</code>, <code>hasMore</code>), so we wrote our own merge.</p>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a status filter dropdown that keeps its own cached list</summary>
+<p>Add <code>const [status, setStatus] = useState&lt;PostStatus | ''&gt;('')</code>, a <code>&lt;select&gt;</code>, and pass <code>status: status || undefined</code> in <code>variables</code>. Because <code>status</code> is in <code>keyArgs</code>, each filter keeps its own pages. Switch back and forth and notice there's no network request for filters you've already seen.</p>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a <code>read</code> function that hides drafts from non-authors</summary>
+<p>Field policies can also have <code>read(existing, {'{'} readField {'}'})</code>, which transforms what components see without changing what's stored. Filter <code>existing.items</code> using <code>readField('status', item)</code>. That's a client-side view. The real rule still belongs on the server (Chapter 10 exercise).</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> What would happen if <code>skip</code> were in <code>keyArgs</code>?</summary>
+<p>Each page would be cached separately again. <code>fetchMore</code> would write page 2 into its own entry, and the visible list (page 1's entry) wouldn't grow.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why debounce the search?</summary>
+<p>Without it, typing "dataloader" sends ten requests, one per keystroke, and responses can arrive out of order. Debouncing sends one request after the user pauses.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

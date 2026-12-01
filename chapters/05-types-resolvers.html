@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>5. Object Types &amp; Resolvers · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="05-types-resolvers">
+<main><article>
+
+<p class="eyebrow">Chapter 5</p>
+<h1>Object Types &amp; Resolvers</h1>
+<p class="lead">Model your first real type, <code>Post</code>, with fields, an enum and a computed field, and serve it from a feature module. For now the data lives in memory. Chapter 7 moves it into a database.</p>
+<div class="chapter-meta"><span>⏱ 35 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li><code>@ObjectType</code>, <code>@Field</code>, <code>ID</code>, <code>Int</code> and nullable fields</li>
+    <li>Enums with <code>registerEnumType</code></li>
+    <li>Feature modules, and resolvers bound to a type with <code>@Resolver(() =&gt; Post)</code></li>
+    <li>Computed fields with <code>@ResolveField</code> and <code>@Parent</code></li>
+    <li>The four resolver arguments: parent, args, context, info</li>
+  </ul>
+</div>
+
+<h2>1. Generate the posts feature</h2>
+<p>In <code>server/</code>:</p>
+<script type="text/x-code" data-lang="bash">
+  npx nest g module posts
+  npx nest g service posts --no-spec
+  npx nest g resolver posts --no-spec
+</script>
+<p>The CLI created <code>src/posts/</code> and added <code>PostsModule</code> to <code>AppModule</code>'s imports. Check that <code>src/app.module.ts</code> now has <code>PostsModule</code> in <code>imports</code>.</p>
+
+<h2>2. Define an enum</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/post-status.enum.ts">
+  import { registerEnumType } from '@nestjs/graphql';
+
+  export enum PostStatus {
+    DRAFT = 'DRAFT',
+    PUBLISHED = 'PUBLISHED',
+    ARCHIVED = 'ARCHIVED',
+  }
+
+  // Tell GraphQL about the TypeScript enum
+  registerEnumType(PostStatus, {
+    name: 'PostStatus',
+    description: 'Publication state of a post',
+  });
+</script>
+<div class="callout tip">
+  <strong class="title">Use string enums</strong>
+  <p>Give each member an explicit string value (<code>DRAFT = 'DRAFT'</code>). The values are readable in the database and logs, and match the names clients send.</p>
+</div>
+
+<h2>3. Define the object type</h2>
+<p>We name the file <code>post.entity.ts</code> because in Chapter 7 this same class will also become the database entity.</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/post.entity.ts">
+  import { Field, ID, Int, ObjectType } from '@nestjs/graphql';
+  import { PostStatus } from './post-status.enum.js';
+
+  @ObjectType({ description: 'A blog post' })
+  export class Post {
+    @Field(() => ID)
+    id: string;
+
+    @Field()                 // string → String! (inferred)
+    title: string;
+
+    @Field()
+    content: string;
+
+    @Field(() => PostStatus)
+    status: PostStatus;
+
+    @Field(() => Int)        // number would otherwise become Float
+    views: number;
+
+    @Field({ nullable: true, description: 'Optional cover image URL' })
+    coverUrl?: string;
+
+    @Field()                 // Date → DateTime!
+    createdAt: Date;
+  }
+</script>
+<table>
+  <thead><tr><th>Decorator option</th><th>Effect in the schema</th></tr></thead>
+  <tbody>
+    <tr><td><code>@Field()</code></td><td>Type inferred from TS: <code>string</code> → <code>String!</code>, <code>boolean</code> → <code>Boolean!</code>, <code>Date</code> → <code>DateTime!</code></td></tr>
+    <tr><td><code>@Field(() =&gt; Int)</code></td><td>Explicit type, required for <code>Int</code>, <code>ID</code>, enums, arrays and other classes</td></tr>
+    <tr><td><code>{ nullable: true }</code></td><td>Removes the <code>!</code></td></tr>
+    <tr><td><code>@Field(() =&gt; [Post])</code></td><td>List: <code>[Post!]!</code></td></tr>
+    <tr><td><code>{ nullable: 'items' }</code> / <code>'itemsAndList'</code></td><td><code>[Post]!</code> / <code>[Post]</code></td></tr>
+    <tr><td><code>{ description, deprecationReason }</code></td><td>Docs and <code>@deprecated</code></td></tr>
+  </tbody>
+</table>
+<div class="callout note">
+  <strong class="title">Fields without <code>@Field</code> stay private</strong>
+  <p>Only decorated properties end up in the schema. You'll use this in Chapter 9 to keep a user's <code>password</code> hash out of the API.</p>
+</div>
+
+<h2>4. The service (in-memory data for now)</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.service.ts">
+  import { Injectable } from '@nestjs/common';
+  import { Post } from './post.entity.js';
+  import { PostStatus } from './post-status.enum.js';
+
+  @Injectable()
+  export class PostsService {
+    private posts: Post[] = [
+      {
+        id: '1',
+        title: 'Hello GraphQL',
+        content: 'GraphQL lets clients ask for exactly the data they need, nothing more and nothing less.',
+        status: PostStatus.PUBLISHED,
+        views: 120,
+        createdAt: new Date('2026-01-10T09:00:00Z'),
+      },
+      {
+        id: '2',
+        title: 'NestJS loves decorators',
+        content: 'With the code-first approach, TypeScript classes become your GraphQL schema.',
+        status: PostStatus.PUBLISHED,
+        views: 75,
+        coverUrl: 'https://picsum.photos/seed/nest/800/400',
+        createdAt: new Date('2026-02-02T12:30:00Z'),
+      },
+      {
+        id: '3',
+        title: 'Draft: resolvers deep dive',
+        content: 'Every field can have a resolver. Most just return a property of the parent object.',
+        status: PostStatus.DRAFT,
+        views: 0,
+        createdAt: new Date('2026-03-15T18:45:00Z'),
+      },
+    ];
+
+    findAll(status?: PostStatus): Post[] {
+      return status ? this.posts.filter((p) => p.status === status) : this.posts;
+    }
+
+    findOne(id: string): Post | undefined {
+      return this.posts.find((p) => p.id === id);
+    }
+  }
+</script>
+
+<h2>5. The resolver</h2>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts">
+  import { Args, ID, Int, Parent, Query, ResolveField, Resolver } from '@nestjs/graphql';
+  import { Post } from './post.entity.js';
+  import { PostStatus } from './post-status.enum.js';
+  import { PostsService } from './posts.service.js';
+
+  @Resolver(() => Post) // this resolver "owns" the Post type
+  export class PostsResolver {
+    constructor(private readonly postsService: PostsService) {}
+
+    // posts(status: PostStatus): [Post!]!
+    @Query(() => [Post], { name: 'posts', description: 'List posts' })
+    findAll(
+      @Args('status', { type: () => PostStatus, nullable: true }) status?: PostStatus,
+    ): Post[] {
+      return this.postsService.findAll(status);
+    }
+
+    // post(id: ID!): Post   (nullable: returns null when not found)
+    @Query(() => Post, { name: 'post', nullable: true })
+    findOne(@Args('id', { type: () => ID }) id: string): Post | undefined {
+      return this.postsService.findOne(id);
+    }
+
+    // A computed field: Post.excerpt(length: Int! = 40): String!
+    @ResolveField(() => String)
+    excerpt(
+      @Parent() post: Post,
+      @Args('length', { type: () => Int, defaultValue: 40 }) length: number,
+    ): string {
+      return post.content.length > length
+        ? post.content.slice(0, length).trimEnd() + '…'
+        : post.content;
+    }
+
+    // Another computed field, no args
+    @ResolveField(() => Int)
+    readingTimeMinutes(@Parent() post: Post): number {
+      const words = post.content.split(/\s+/).length;
+      return Math.max(1, Math.round(words / 200));
+    }
+  }
+</script>
+<p>Make sure the module registers both providers. The CLI does this, but double-check:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.module.ts">
+  import { Module } from '@nestjs/common';
+  import { PostsResolver } from './posts.resolver.js';
+  import { PostsService } from './posts.service.js';
+
+  @Module({
+    providers: [PostsResolver, PostsService],
+  })
+  export class PostsModule {}
+</script>
+
+<p>The generated schema now contains:</p>
+<script type="text/x-code" data-lang="graphql" data-file="src/schema.gql (excerpt)">
+  """A blog post"""
+  type Post {
+    content: String!
+    """Optional cover image URL"""
+    coverUrl: String
+    createdAt: DateTime!
+    excerpt(length: Int! = 40): String!
+    id: ID!
+    readingTimeMinutes: Int!
+    status: PostStatus!
+    title: String!
+    views: Int!
+  }
+
+  """Publication state of a post"""
+  enum PostStatus {
+    ARCHIVED
+    DRAFT
+    PUBLISHED
+  }
+
+  type Query {
+    post(id: ID!): Post
+    """List posts"""
+    posts(status: PostStatus): [Post!]!
+    # …hello, add, serverTime
+  }
+</script>
+
+<h2>6. Try it</h2>
+<p>In Sandbox (<a href="http://localhost:3000/graphql" target="_blank" rel="noopener">localhost:3000/graphql</a>):</p>
+<script type="text/x-code" data-lang="graphql">
+  query Posts {
+    published: posts(status: PUBLISHED) {
+      id
+      title
+      excerpt(length: 20)
+      readingTimeMinutes
+      createdAt
+    }
+    drafts: posts(status: DRAFT) { id title }
+    missing: post(id: "999") { title }
+  }
+</script>
+<p>Notice <code>missing</code> is <code>null</code>, not an error. That's why <code>post</code> is nullable.</p>
+
+<h2>7. How resolvers actually run</h2>
+<p>For the query above, GraphQL calls <code>PostsResolver.findAll</code> once, which returns an array of plain <code>Post</code> objects. Then <strong>for each post</strong> it resolves the selected fields:</p>
+<ul>
+  <li><code>id</code>, <code>title</code>, <code>createdAt</code>: no resolver defined, so the default resolver just reads <code>post.id</code> and so on.</li>
+  <li><code>excerpt</code>, <code>readingTimeMinutes</code>: your <code>@ResolveField</code> methods run, with the post as <code>@Parent()</code>.</li>
+</ul>
+<p>If the client doesn't ask for <code>excerpt</code>, that method never runs. That's GraphQL's laziness at work.</p>
+
+<h3>The resolver argument decorators</h3>
+<table>
+  <thead><tr><th>Decorator</th><th>Gives you</th><th>Typical use</th></tr></thead>
+  <tbody>
+    <tr><td><code>@Parent()</code></td><td>The object being resolved (the post)</td><td>Computed fields, relations</td></tr>
+    <tr><td><code>@Args('name')</code> / <code>@Args()</code></td><td>One argument / all arguments</td><td>Filters, IDs, inputs</td></tr>
+    <tr><td><code>@Context()</code></td><td>Per-request object (the HTTP request, the user, loaders)</td><td>Auth, DataLoader</td></tr>
+    <tr><td><code>@Info()</code></td><td>The query AST and field info</td><td>Advanced optimizations</td></tr>
+  </tbody>
+</table>
+
+<h3>Resolvers can be async</h3>
+<p>Any resolver can return a <code>Promise</code> (or be <code>async</code>). GraphQL waits for it. In Chapter 7 every service method becomes <code>async</code> when we add a database, and the resolvers barely change.</p>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a <code>postsCount(status: PostStatus): Int!</code> query</summary>
+<script type="text/x-code" data-lang="ts" data-file="posts.resolver.ts (add inside the class)">
+  @Query(() => Int)
+  postsCount(
+    @Args('status', { type: () => PostStatus, nullable: true }) status?: PostStatus,
+  ): number {
+    return this.postsService.findAll(status).length;
+  }
+</script>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a computed <code>isPopular: Boolean!</code> field (true when views ≥ 100)</summary>
+<script type="text/x-code" data-lang="ts" data-file="posts.resolver.ts (add inside the class)">
+  @ResolveField(() => Boolean)
+  isPopular(@Parent() post: Post): boolean {
+    return post.views >= 100;
+  }
+</script>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Mark <code>coverUrl</code> as deprecated in favour of a new <code>imageUrl</code> field</summary>
+<script type="text/x-code" data-lang="ts" data-file="post.entity.ts">
+  @Field({ nullable: true, deprecationReason: 'Use imageUrl' })
+  coverUrl?: string;
+
+  @Field({ nullable: true })
+  imageUrl?: string;
+</script>
+<p>Sandbox now shows <code>coverUrl</code> crossed out. Revert this afterwards, because later chapters use <code>coverUrl</code>.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> What's the difference between <code>@Query</code> and <code>@ResolveField</code>?</summary>
+<p><code>@Query</code> adds a field to the root <code>Query</code> type, an entry point. <code>@ResolveField</code> adds or overrides a field on the resolver's own type (<code>Post</code>) and receives the parent post.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why must you call <code>registerEnumType</code>?</summary>
+<p>TypeScript enums don't exist at runtime as type information Nest can reflect on. Registering gives the enum a GraphQL name so it can be used with <code>() =&gt; PostStatus</code>.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

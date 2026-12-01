@@ -1,0 +1,339 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>10. Errors, Filtering &amp; Pagination · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="10-errors-pagination">
+<main><article>
+
+<p class="eyebrow">Chapter 10</p>
+<h1>Errors, Filtering &amp; Pagination</h1>
+<p class="lead">Make errors predictable for clients, group query arguments into a validated <code>@ArgsType</code>, and return large lists page by page with a reusable generic type.</p>
+<div class="chapter-meta"><span>⏱ 45 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>How Nest exceptions become GraphQL errors, and how to shape them with <code>formatError</code></li>
+    <li>Throwing custom <code>GraphQLError</code>s with your own codes</li>
+    <li>The "errors as data" pattern</li>
+    <li><code>@ArgsType</code> for search and filters</li>
+    <li>Offset pagination with a generic <code>Paginated&lt;T&gt;</code> type, and how cursor pagination differs</li>
+  </ul>
+</div>
+
+<h2>Part A: errors</h2>
+
+<h3>How errors flow</h3>
+<p>When a resolver throws, GraphQL catches it, sets that field to <code>null</code> and adds an entry to <code>errors</code>. NestJS turns its HTTP exceptions into GraphQL errors with an <code>extensions.code</code>. You've already seen:</p>
+<table>
+  <thead><tr><th>You throw</th><th>Client sees <code>extensions.code</code></th></tr></thead>
+  <tbody>
+    <tr><td><code>new UnauthorizedException()</code></td><td><code>UNAUTHENTICATED</code></td></tr>
+    <tr><td><code>new ForbiddenException()</code></td><td><code>FORBIDDEN</code></td></tr>
+    <tr><td><code>new BadRequestException()</code> / ValidationPipe</td><td><code>BAD_REQUEST</code></td></tr>
+    <tr><td><code>new NotFoundException()</code></td><td><code>NOT_FOUND</code></td></tr>
+    <tr><td>Any other thrown <code>Error</code></td><td><code>INTERNAL_SERVER_ERROR</code></td></tr>
+  </tbody>
+</table>
+<p>Exact messages and extra fields vary between versions, which is a good reason to shape the output yourself.</p>
+
+<h3>A predictable error format</h3>
+<p>Add <code>formatError</code> (and turn off stack traces outside development) in the <code>useFactory</code> of <code>GraphQLModule.forRootAsync</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/common/format-gql-error.ts">
+  import type { GraphQLFormattedError } from 'graphql';
+
+  const isProd = process.env.NODE_ENV === 'production';
+
+  /**
+   * Normalizes every error to:
+   * { message, path, locations, extensions: { code, details? } }
+   */
+  export function formatGqlError(formatted: GraphQLFormattedError): GraphQLFormattedError {
+    const code = (formatted.extensions?.code as string | undefined) ?? 'INTERNAL_SERVER_ERROR';
+    const original = formatted.extensions?.originalError as { message?: string | string[] } | undefined;
+    const details = Array.isArray(original?.message) ? original.message : undefined;
+
+    // Never leak internal error messages (SQL errors, stack info…) in production
+    const message =
+      code === 'INTERNAL_SERVER_ERROR' && isProd
+        ? 'Something went wrong'
+        : details
+          ? 'Validation failed'
+          : formatted.message;
+
+    return {
+      message,
+      path: formatted.path,
+      locations: formatted.locations,
+      extensions: { code, ...(details ? { details } : {}) },
+    };
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts (inside useFactory's returned object)">
+  import { formatGqlError } from './common/format-gql-error.js';
+
+          formatError: formatGqlError,
+          includeStacktraceInErrorResponses: process.env.NODE_ENV !== 'production',
+</script>
+<p>Now a validation failure looks like this, every time:</p>
+<script type="text/x-code" data-lang="json" data-file="Response">
+  {
+    "errors": [{
+      "message": "Validation failed",
+      "path": ["createPost"],
+      "locations": [{ "line": 2, "column": 3 }],
+      "extensions": {
+        "code": "BAD_REQUEST",
+        "details": ["title must be longer than or equal to 3 characters"]
+      }
+    }],
+    "data": null
+  }
+</script>
+
+<h3>Custom error codes</h3>
+<p>For domain-specific errors, throw a <code>GraphQLError</code> with your own code. Clients can branch on it:</p>
+<script type="text/x-code" data-lang="ts" data-file="Example">
+  import { GraphQLError } from 'graphql';
+
+  throw new GraphQLError('This post is archived and cannot be edited', {
+    extensions: { code: 'POST_ARCHIVED', postId: post.id },
+  });
+</script>
+<p>Try it: in <code>PostsService.update</code>, throw this error when <code>post.status === PostStatus.ARCHIVED</code>.</p>
+
+<h3>The "errors as data" pattern</h3>
+<p>For <em>expected</em> failures that the UI must handle (e.g. "username taken"), some teams return them as part of the schema instead of in <code>errors</code>:</p>
+<script type="text/x-code" data-lang="graphql" data-file="Schema design (concept)">
+  type UsernameTaken { message: String! suggestion: String! }
+  union RegisterResult = AuthPayload | UsernameTaken
+
+  type Mutation { register(input: RegisterInput!): RegisterResult! }
+</script>
+<p>The client is then <em>forced by the types</em> to handle each case with <code>... on UsernameTaken</code>. Use <code>errors</code> for unexpected or technical failures, and union results for business outcomes the UI shows. You'll build unions in Chapter 12.</p>
+
+<h2>Part B: filtering and pagination</h2>
+
+<h3>Why paginate?</h3>
+<p>A <code>posts: [Post!]!</code> field returning every row breaks as the table grows. Every list field that can grow without limit needs a page size and a way to fetch more.</p>
+
+<table>
+  <thead><tr><th>Style</th><th>Args</th><th>Pros</th><th>Cons</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Offset</strong></td><td><code>skip</code>, <code>take</code></td><td>Simple; jump to page N; easy totals</td><td>Rows can shift if items are inserted while paging; slow at huge offsets</td></tr>
+    <tr><td><strong>Cursor</strong> (Relay)</td><td><code>first</code>, <code>after</code></td><td>Stable under inserts; fast at any depth; great for infinite scroll</td><td>More complex; no "jump to page 7"</td></tr>
+  </tbody>
+</table>
+<p>We'll implement offset pagination (it suits a blog well and is easy to reason about), then look at the cursor shape you'll see in big public APIs.</p>
+
+<h3>1. A generic paginated type</h3>
+<script type="text/x-code" data-lang="ts" data-file="src/common/pagination/paginated.ts">
+  import { Type } from '@nestjs/common';
+  import { Field, Int, ObjectType } from '@nestjs/graphql';
+
+  export interface IPaginated<T> {
+    items: T[];
+    totalCount: number;
+    hasMore: boolean;
+  }
+
+  /** Paginated(Post) → a GraphQL type with items: [Post!]!, totalCount, hasMore */
+  export function Paginated<T>(classRef: Type<T>): Type<IPaginated<T>> {
+    @ObjectType({ isAbstract: true }) // abstract: not added to the schema by itself
+    abstract class PaginatedType implements IPaginated<T> {
+      @Field(() => [classRef])
+      items: T[];
+
+      @Field(() => Int)
+      totalCount: number;
+
+      @Field()
+      hasMore: boolean;
+    }
+    return PaginatedType as Type<IPaginated<T>>;
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/dto/paginated-posts.ts">
+  import { ObjectType } from '@nestjs/graphql';
+  import { Paginated } from '../../common/pagination/paginated.js';
+  import { Post } from '../post.entity.js';
+
+  @ObjectType()
+  export class PaginatedPosts extends Paginated(Post) {}
+</script>
+
+<h3>2. Arguments as a class</h3>
+<p>An <code>@ArgsType</code> class bundles several <em>top-level</em> arguments (unlike an input type, which is a single nested object) and lets you validate them:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/dto/posts.args.ts">
+  import { ArgsType, Field, ID, Int } from '@nestjs/graphql';
+  import { IsEnum, IsInt, IsOptional, IsString, IsUUID, Max, MaxLength, Min } from 'class-validator';
+  import { PostStatus } from '../post-status.enum.js';
+
+  @ArgsType()
+  export class PostsArgs {
+    @Field(() => Int, { defaultValue: 0 })
+    @IsInt()
+    @Min(0)
+    skip: number = 0;
+
+    @Field(() => Int, { defaultValue: 10 })
+    @IsInt()
+    @Min(1)
+    @Max(50) // never let clients ask for a million rows
+    take: number = 10;
+
+    @Field({ nullable: true, description: 'Matches title or content' })
+    @IsOptional()
+    @IsString()
+    @MaxLength(100)
+    search?: string;
+
+    @Field(() => PostStatus, { nullable: true })
+    @IsOptional()
+    @IsEnum(PostStatus)
+    status?: PostStatus;
+
+    @Field(() => ID, { nullable: true })
+    @IsOptional()
+    @IsUUID()
+    authorId?: string;
+  }
+</script>
+
+<h3>3. The service query</h3>
+<p>Add to <code>PostsService</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.service.ts (add)">
+  import { PaginatedPosts } from './dto/paginated-posts.js';
+  import { PostsArgs } from './dto/posts.args.js';
+
+    async findPaginated(args: PostsArgs): Promise<PaginatedPosts> {
+      const { skip, take, status, search, authorId } = args;
+
+      const qb = this.postsRepo
+        .createQueryBuilder('post')
+        .orderBy('post.createdAt', 'DESC')
+        .addOrderBy('post.id', 'DESC') // tie-breaker → stable order
+        .skip(skip)
+        .take(take);
+
+      if (status) qb.andWhere('post.status = :status', { status });
+      if (authorId) qb.andWhere('post.authorId = :authorId', { authorId });
+      if (search) {
+        // parameters (:q) are escaped by TypeORM, never concatenate user input into SQL
+        qb.andWhere('(post.title LIKE :q OR post.content LIKE :q)', { q: `%${search}%` });
+      }
+
+      const [items, totalCount] = await qb.getManyAndCount();
+      return { items, totalCount, hasMore: skip + items.length < totalCount };
+    }
+</script>
+
+<h3>4. Replace the <code>posts</code> query</h3>
+<p>In <code>PostsResolver</code>, replace the old <code>findAll</code> with:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/posts.resolver.ts (replace findAll)">
+  import { PaginatedPosts } from './dto/paginated-posts.js';
+  import { PostsArgs } from './dto/posts.args.js';
+
+    @Query(() => PaginatedPosts, { name: 'posts' })
+    findAll(@Args() args: PostsArgs): Promise<PaginatedPosts> {
+      return this.postsService.findPaginated(args);
+    }
+</script>
+<p>Note <code>@Args()</code> with no name: each property of the class becomes its own argument:</p>
+<script type="text/x-code" data-lang="graphql" data-file="src/schema.gql (excerpt)">
+  type PaginatedPosts {
+    hasMore: Boolean!
+    items: [Post!]!
+    totalCount: Int!
+  }
+
+  type Query {
+    posts(authorId: ID, search: String, skip: Int! = 0, status: PostStatus, take: Int! = 10): PaginatedPosts!
+  }
+</script>
+
+<h3>5. Try it</h3>
+<script type="text/x-code" data-lang="graphql">
+  query Page($skip: Int!, $search: String) {
+    posts(skip: $skip, take: 5, search: $search, status: PUBLISHED) {
+      totalCount
+      hasMore
+      items { title author { name } createdAt }
+    }
+  }
+</script>
+<script type="text/x-code" data-lang="json" data-file="Variables">
+  { "skip": 0, "search": "loader" }
+</script>
+<p>Change <code>skip</code> to 5, 10, 15… and watch <code>hasMore</code> flip to <code>false</code> on the last page. Try <code>take: 500</code> to see validation stop it.</p>
+
+<h3>Cursor-based (Relay) connections, for reference</h3>
+<p>Large public APIs (GitHub, Shopify) use the Relay "connection" spec. The shape:</p>
+<script type="text/x-code" data-lang="graphql" data-file="Relay connection shape">
+  type PostEdge {
+    cursor: String!   # opaque position marker, e.g. base64("2026-03-01T10:00:00Z|uuid")
+    node: Post!
+  }
+
+  type PageInfo {
+    hasNextPage: Boolean!
+    endCursor: String
+  }
+
+  type PostConnection {
+    edges: [PostEdge!]!
+    pageInfo: PageInfo!
+    totalCount: Int!
+  }
+
+  type Query {
+    postsConnection(first: Int = 10, after: String): PostConnection!
+  }
+</script>
+<p>The server decodes <code>after</code> into the last row's sort key and runs a <strong>keyset</strong> query such as <code>WHERE (createdAt, id) &lt; (:createdAt, :id) ORDER BY createdAt DESC, id DESC LIMIT :first + 1</code>. Fetching one extra row tells you whether there is a next page. Because it seeks to a position instead of counting rows, it stays fast and stable on huge tables. It works best on Postgres, where row-value comparisons and precise timestamps are built in.</p>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a <code>sortBy</code> argument (<code>NEWEST</code>, <code>OLDEST</code>, <code>MOST_VIEWED</code>)</summary>
+<script type="text/x-code" data-lang="ts" data-file="src/posts/dto/post-sort.enum.ts">
+  import { registerEnumType } from '@nestjs/graphql';
+  export enum PostSort { NEWEST = 'NEWEST', OLDEST = 'OLDEST', MOST_VIEWED = 'MOST_VIEWED' }
+  registerEnumType(PostSort, { name: 'PostSort' });
+</script>
+<script type="text/x-code" data-lang="ts" data-file="posts.args.ts (add)">
+  @Field(() => PostSort, { defaultValue: PostSort.NEWEST })
+  @IsEnum(PostSort)
+  sortBy: PostSort = PostSort.NEWEST;
+</script>
+<script type="text/x-code" data-lang="ts" data-file="findPaginated (replace the orderBy lines)">
+  const orderMap = {
+    NEWEST: ['post.createdAt', 'DESC'],
+    OLDEST: ['post.createdAt', 'ASC'],
+    MOST_VIEWED: ['post.views', 'DESC'],
+  } as const;
+  const [column, direction] = orderMap[args.sortBy];
+  qb.orderBy(column, direction).addOrderBy('post.id', 'DESC');
+</script>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Make drafts visible only to their author</summary>
+<p>The <code>posts</code> query isn't guarded, so read the token softly (as in the Chapter 9 email exercise). If there's no user, force <code>status = PUBLISHED</code>. If there is one, add <code>(post.status = 'PUBLISHED' OR post.authorId = :me)</code> to the query.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> <code>@ArgsType</code> vs <code>@InputType</code>?</summary>
+<p><code>@ArgsType</code> flattens the class into several top-level arguments: <code>posts(skip:, take:)</code>. <code>@InputType</code> is one structured argument: <code>createPost(input: {…})</code>. Use args for queries with filters and inputs for mutations.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why add <code>post.id</code> as a second sort column?</summary>
+<p>Many rows can share the same <code>createdAt</code>. Without a unique tie-breaker the database may return tied rows in any order, so items could repeat or vanish between pages.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

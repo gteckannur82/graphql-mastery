@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>20. Performance &amp; Security · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="20-performance-security">
+<main><article>
+
+<p class="eyebrow">Chapter 20</p>
+<h1>Performance &amp; Security</h1>
+<p class="lead">A GraphQL endpoint accepts arbitrary queries from the internet, so its flexibility is also an attack surface. This chapter hardens the API with complexity limits, rate limiting and production settings, and covers the main performance tools.</p>
+<div class="chapter-meta"><span>⏱ 45 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>Query complexity scoring with a custom Apollo plugin</li>
+    <li>Rate limiting GraphQL with <code>@nestjs/throttler</code></li>
+    <li>Production settings: introspection, landing page, error masking</li>
+    <li>Token storage trade-offs and CSRF</li>
+    <li>Performance: batching, caching layers, persisted queries</li>
+  </ul>
+</div>
+
+<h2>1. Query complexity limits</h2>
+<p>Depth limits (Chapter 12) stop deep queries, but a shallow query can still be expensive: <code>posts(take: 50) { items { author { posts { … } } } }</code>. <strong>Complexity analysis</strong> gives every field a cost and rejects queries over a budget before they run.</p>
+<script type="text/x-code" data-lang="bash">
+  npm i graphql-query-complexity
+</script>
+<script type="text/x-code" data-lang="ts" data-file="server/src/common/plugins/complexity.plugin.ts">
+  import { Plugin } from '@nestjs/apollo';
+  import { GraphQLSchemaHost } from '@nestjs/graphql';
+  import type { ApolloServerPlugin, GraphQLRequestListener } from '@apollo/server';
+  import { GraphQLError } from 'graphql';
+  import { fieldExtensionsEstimator, getComplexity, simpleEstimator } from 'graphql-query-complexity';
+
+  const MAX_COMPLEXITY = 300;
+
+  @Plugin()
+  export class ComplexityPlugin implements ApolloServerPlugin {
+    constructor(private readonly gqlSchemaHost: GraphQLSchemaHost) {}
+
+    async requestDidStart(): Promise<GraphQLRequestListener<any>> {
+      const { schema } = this.gqlSchemaHost;
+      return {
+        async didResolveOperation({ request, document }) {
+          const complexity = getComplexity({
+            schema,
+            operationName: request.operationName,
+            query: document,
+            variables: request.variables,
+            estimators: [
+              fieldExtensionsEstimator(),               // uses @Field({ complexity })
+              simpleEstimator({ defaultComplexity: 1 }), // everything else costs 1
+            ],
+          });
+          if (complexity > MAX_COMPLEXITY) {
+            throw new GraphQLError(`Query is too complex: ${complexity} > ${MAX_COMPLEXITY}`, {
+              extensions: { code: 'QUERY_TOO_COMPLEX' },
+            });
+          }
+        },
+      };
+    }
+  }
+</script>
+<p>Register it as a provider in <code>AppModule</code> (<code>providers: [..., ComplexityPlugin]</code>). Then make list fields cost more, based on how many items they can return:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/src/posts/posts.resolver.ts (posts query)">
+    @Query(() => PaginatedPosts, {
+      name: 'posts',
+      // cost = page size × cost of each item's selection
+      complexity: (options) => (options.args.take ?? 10) * options.childComplexity,
+    })
+    findAll(@Args() args: PostsArgs): Promise<PaginatedPosts> {
+      return this.postsService.findPaginated(args);
+    }
+</script>
+<p>Now <code>posts(take: 50) {'{'} items {'{'} author {'{'} posts {'{'} title {'}'} {'}'} {'}'} {'}'}</code> gets rejected, while normal page-sized queries pass.</p>
+
+<h2>2. Rate limiting</h2>
+<script type="text/x-code" data-lang="bash">
+  npm i @nestjs/throttler
+</script>
+<p>The stock <code>ThrottlerGuard</code> expects an HTTP request and response. This subclass fetches them from the GraphQL context, and skips WebSocket operations, which have no HTTP response:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/src/common/guards/gql-throttler.guard.ts">
+  import { ExecutionContext, Injectable } from '@nestjs/common';
+  import { GqlContextType, GqlExecutionContext } from '@nestjs/graphql';
+  import { ThrottlerGuard } from '@nestjs/throttler';
+
+  @Injectable()
+  export class GqlThrottlerGuard extends ThrottlerGuard {
+    getRequestResponse(context: ExecutionContext) {
+      if (context.getType<GqlContextType>() === 'graphql') {
+        const { req } = GqlExecutionContext.create(context).getContext();
+        return { req, res: req.res };
+      }
+      return super.getRequestResponse(context); // plain REST routes
+    }
+
+    protected async shouldSkip(context: ExecutionContext): Promise<boolean> {
+      if (context.getType<GqlContextType>() === 'graphql') {
+        const { req } = GqlExecutionContext.create(context).getContext();
+        if (!req?.res) return true; // subscription over WebSocket
+      }
+      return super.shouldSkip(context);
+    }
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="server/src/app.module.ts (additions)">
+  import { APP_GUARD } from '@nestjs/core';
+  import { ThrottlerModule } from '@nestjs/throttler';
+  import { GqlThrottlerGuard } from './common/guards/gql-throttler.guard.js';
+
+  // imports:
+      ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]), // 120 requests / minute / IP
+
+  // providers:
+      { provide: APP_GUARD, useClass: GqlThrottlerGuard },
+</script>
+<p>Brute-force targets like <code>login</code> deserve a much stricter limit:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/src/auth/auth.resolver.ts">
+  import { Throttle } from '@nestjs/throttler';
+
+    @Mutation(() => AuthPayload)
+    @Throttle({ default: { limit: 5, ttl: 60_000 } }) // 5 attempts per minute
+    login(@Args('input') input: LoginInput): Promise<AuthPayload> {
+      return this.authService.login(input);
+    }
+</script>
+<div class="callout warn">
+  <strong class="title">One HTTP request ≠ one operation</strong>
+  <p>Rate limits count HTTP requests, but one request can hold a huge query, which is why complexity limits matter too. Behind a proxy or load balancer, enable Express's <code>trust proxy</code> setting so <code>req.ip</code> is the real client IP and not the proxy's.</p>
+</div>
+
+<h2>3. Production settings</h2>
+<script type="text/x-code" data-lang="ts" data-file="server/src/app.module.ts (useFactory return value)">
+  const isProd = process.env.NODE_ENV === 'production';
+
+  return {
+    autoSchemaFile: isProd ? true : join(process.cwd(), 'src/schema.gql'), // in-memory in prod
+    sortSchema: true,
+    playground: false,
+    introspection: !isProd,                                                // hide schema
+    plugins: isProd ? [] : [ApolloServerPluginLandingPageLocalDefault()],  // no Sandbox
+    includeStacktraceInErrorResponses: !isProd,
+    formatError: formatGqlError,                                           // masks internals
+    validationRules: [depthLimit(7)],
+    // …subscriptions and context as before
+  };
+</script>
+<table>
+  <thead><tr><th>Setting</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td><code>introspection: false</code></td><td>Don't hand attackers a map. Your own clients use the committed schema and codegen. (Security through obscurity alone is not enough, so keep the other limits too.)</td></tr>
+    <tr><td>No landing page</td><td>No public IDE on your production endpoint</td></tr>
+    <tr><td>No stack traces, masked internal errors</td><td>SQL errors and file paths leak implementation details</td></tr>
+    <tr><td><code>csrfPrevention</code> (on by default)</td><td>Blocks "simple" cross-site requests. Keep it on.</td></tr>
+    <tr><td>Strict CORS origins</td><td>Only your frontend's domain, via <code>CORS_ORIGIN</code></td></tr>
+    <tr><td>Body size limit</td><td>Huge query documents are a cheap DoS. Express's JSON limit defaults to 100kb.</td></tr>
+  </tbody>
+</table>
+
+<h2>4. Where to keep the token</h2>
+<table>
+  <thead><tr><th></th><th>localStorage + header (this guide)</th><th>httpOnly cookie</th></tr></thead>
+  <tbody>
+    <tr><td>Readable by JS?</td><td>Yes, so XSS can steal it</td><td>No</td></tr>
+    <tr><td>CSRF risk</td><td>None (browsers don't attach it automatically)</td><td>Yes, needs SameSite cookies + CSRF protection</td></tr>
+    <tr><td>Works for mobile apps / other domains</td><td>Easily</td><td>Harder</td></tr>
+    <tr><td>Setup effort</td><td>Low</td><td>Medium (cookie parsing, <code>credentials: 'include'</code>, refresh flow)</td></tr>
+  </tbody>
+</table>
+<p>Whatever you choose: use short-lived access tokens, sanitize any HTML you render (React escapes by default; avoid <code>dangerouslySetInnerHTML</code>), and add a refresh-token flow for long sessions.</p>
+
+<h2>5. Performance toolbox</h2>
+<h3>Batching at every level</h3>
+<ul>
+  <li><strong>DataLoader</strong> (Chapter 8) batches database lookups within a request. This is the single biggest win.</li>
+  <li><strong>Select only needed columns</strong> in hot paths, and add database <strong>indexes</strong> on columns you filter and sort by (<code>authorId</code>, <code>status</code>, <code>createdAt</code>). With TypeORM: <code>@Index()</code> on the column.</li>
+</ul>
+
+<h3>Caching layers</h3>
+<table>
+  <thead><tr><th>Layer</th><th>Tool</th><th>Caches</th></tr></thead>
+  <tbody>
+    <tr><td>Client</td><td>Apollo <code>InMemoryCache</code></td><td>Normalized objects; avoids repeat requests</td></tr>
+    <tr><td>Request</td><td>DataLoader</td><td>Duplicate lookups within one request</td></tr>
+    <tr><td>Application</td><td>Redis / <code>@nestjs/cache-manager</code></td><td>Expensive computed results across requests</td></tr>
+    <tr><td>HTTP / CDN</td><td>Persisted queries over GET + cache headers</td><td>Whole public responses at the edge</td></tr>
+  </tbody>
+</table>
+
+<h3>Persisted queries</h3>
+<p>Automatic Persisted Queries (APQ) send a SHA-256 hash instead of the full query text. The server caches hash → query after the first request. This shrinks request size, and when combined with GET requests it makes responses CDN-cacheable. Apollo Server supports APQ out of the box. On the client, add <code>PersistedQueryLink</code> from <code>@apollo/client/link/persisted-queries</code> in front of <code>httpLink</code>. Taking it further, an <strong>allowlist</strong> of persisted operations means the server only runs queries your own app shipped, which is very strong protection for private APIs.</p>
+
+<h3>Measure first</h3>
+<ul>
+  <li>Log slow operations with a small Apollo plugin (time from <code>requestDidStart</code> to <code>willSendResponse</code>, keyed by <code>operationName</code>). This is why naming operations matters.</li>
+  <li>Watch your SQL log for N+1 patterns after every new field resolver.</li>
+  <li>Tracing tools (OpenTelemetry, Apollo GraphOS) show per-field timings.</li>
+</ul>
+
+<h2>Security checklist</h2>
+<ul>
+  <li>☐ Depth limit and complexity limit</li>
+  <li>☐ Max page size on every list (<code>@Max(50)</code>)</li>
+  <li>☐ Rate limiting, stricter on auth mutations</li>
+  <li>☐ Introspection and landing page off in production</li>
+  <li>☐ Errors masked, no stack traces</li>
+  <li>☐ Auth guard on every mutation that changes data, ownership checks in services</li>
+  <li>☐ Sensitive fields have no <code>@Field</code> (passwords) or field-level checks (emails)</li>
+  <li>☐ Input validated (class-validator, custom scalars)</li>
+  <li>☐ Secrets in environment variables, never in git</li>
+  <li>☐ CORS restricted to your domains; CSRF prevention left on</li>
+  <li>☐ Dependencies updated (<code>npm audit</code>)</li>
+</ul>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Is turning off introspection enough to secure an API?</summary>
+<p>No. Attackers can still guess field names (and error suggestions like "Did you mean…?" help them). Real protection comes from auth checks, validation and cost limits. Hiding the schema is a small extra layer.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why multiply by <code>take</code> in the complexity function?</summary>
+<p>The cost of a list is roughly items × cost per item. Asking for 50 posts with nested authors does about 50× the work of one.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

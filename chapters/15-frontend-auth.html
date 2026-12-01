@@ -1,0 +1,441 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>15. Auth &amp; Protected Routes · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="15-frontend-auth">
+<main><article>
+
+<p class="eyebrow">Chapter 15</p>
+<h1>Auth &amp; Protected Routes</h1>
+<p class="lead">Replace the copy-pasted token with real login and registration screens. Keep the current user in React context, protect pages with React Router, and reset the Apollo cache when the user changes.</p>
+<div class="chapter-meta"><span>⏱ 50 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>Login and register mutations from React</li>
+    <li>An <code>AuthProvider</code> built on the <code>me</code> query</li>
+    <li>Why you must clear the cache on logout</li>
+    <li>Protected routes with React Router</li>
+    <li>Handling expired tokens globally with an error link</li>
+  </ul>
+</div>
+
+<h2>1. Install React Router</h2>
+<script type="text/x-code" data-lang="bash">
+  npm i react-router
+</script>
+
+<h2>2. Auth operations</h2>
+<script type="text/x-code" data-lang="ts" data-file="client/src/graphql/auth.ts">
+  import { gql } from '@apollo/client';
+
+  export type Me = { __typename?: 'User'; id: string; name: string; email: string; role: 'USER' | 'ADMIN' };
+  export type MeData = { me: Me | null };
+  export type AuthPayloadData = { accessToken: string; user: Me };
+
+  const ME_FIELDS = gql`
+    fragment MeFields on User { id name email role }
+  `;
+
+  export const ME = gql`
+    query Me { me { ...MeFields } }
+    ${ME_FIELDS}
+  `;
+
+  export const LOGIN = gql`
+    mutation Login($input: LoginInput!) {
+      login(input: $input) { accessToken user { ...MeFields } }
+    }
+    ${ME_FIELDS}
+  `;
+
+  export const REGISTER = gql`
+    mutation Register($input: RegisterInput!) {
+      register(input: $input) { accessToken user { ...MeFields } }
+    }
+    ${ME_FIELDS}
+  `;
+</script>
+
+<h2>3. The auth context</h2>
+<p>The token is the source of truth for "logged in". The <code>me</code> query tells us <em>who</em>. If <code>me</code> fails (expired or invalid token), we log out.</p>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/auth/AuthContext.tsx">
+  import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+  import { useApolloClient, useQuery } from '@apollo/client/react';
+  import { ME, type Me, type MeData } from '../graphql/auth';
+  import { clearToken, getToken, setToken } from './token';
+
+  type AuthState = {
+    user: Me | null;
+    loading: boolean;
+    login: (token: string) => Promise<void>;
+    logout: () => Promise<void>;
+  };
+
+  const AuthContext = createContext<AuthState | null>(null);
+
+  export function AuthProvider({ children }: { children: ReactNode }) {
+    const client = useApolloClient();
+    const [token, setTokenState] = useState<string | null>(() => getToken());
+
+    const { data, loading, error } = useQuery<MeData>(ME, { skip: !token });
+
+    const login = useCallback(
+      async (newToken: string) => {
+        setToken(newToken);
+        setTokenState(newToken);
+        // Different user → different data. Refetch everything with the new token.
+        await client.resetStore();
+      },
+      [client],
+    );
+
+    const logout = useCallback(async () => {
+      clearToken();
+      setTokenState(null);
+      // Wipe cached data so the next user can't see the previous user's data.
+      await client.clearStore();
+    }, [client]);
+
+    // An invalid or expired token makes `me` fail → log out
+    useEffect(() => {
+      if (error) void logout();
+    }, [error, logout]);
+
+    // Lets non-React code (like the error link below) trigger a logout
+    useEffect(() => {
+      const onForcedLogout = () => void logout();
+      window.addEventListener('auth:logout', onForcedLogout);
+      return () => window.removeEventListener('auth:logout', onForcedLogout);
+    }, [logout]);
+
+    const value = useMemo<AuthState>(
+      () => ({
+        user: token ? (data?.me ?? null) : null,
+        loading: Boolean(token) && loading,
+        login,
+        logout,
+      }),
+      [token, data, loading, login, logout],
+    );
+
+    return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
+  }
+
+  export function useAuth(): AuthState {
+    const ctx = useContext(AuthContext);
+    if (!ctx) throw new Error('useAuth must be used inside <AuthProvider>');
+    return ctx;
+  }
+</script>
+<div class="callout danger">
+  <strong class="title">Always clear the cache on logout</strong>
+  <p>The Apollo cache lives in memory. If Ada logs out and Alan logs in on the same tab without <code>clearStore()</code>/<code>resetStore()</code>, Alan's screens can briefly show Ada's cached data, including private fields.</p>
+</div>
+<div class="callout note">
+  <strong class="title">localStorage vs httpOnly cookies</strong>
+  <p>Storing the JWT in <code>localStorage</code> is simple and common, but JavaScript can read it, so an XSS bug could steal it. The more secure alternative is an <strong>httpOnly cookie</strong> set by the server, plus CSRF protection. This guide uses <code>localStorage</code> to keep the moving parts visible. Chapter 20 discusses the trade-off.</p>
+</div>
+
+<h2>4. Login and register pages</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/pages/LoginPage.tsx">
+  import { useState, type FormEvent } from 'react';
+  import { useMutation } from '@apollo/client/react';
+  import { Link, useLocation, useNavigate } from 'react-router';
+  import { useAuth } from '../auth/AuthContext';
+  import { LOGIN, type AuthPayloadData } from '../graphql/auth';
+  import { errorMessage } from '../lib/errors';
+
+  type LoginData = { login: AuthPayloadData };
+  type LoginVars = { input: { email: string; password: string } };
+
+  export function LoginPage() {
+    const [email, setEmail] = useState('ada@example.com');
+    const [password, setPassword] = useState('');
+    const { login } = useAuth();
+    const navigate = useNavigate();
+    const location = useLocation();
+    const from = (location.state as { from?: string } | null)?.from ?? '/';
+
+    const [loginMutation, { loading, error }] = useMutation<LoginData, LoginVars>(LOGIN);
+
+    async function onSubmit(e: FormEvent<HTMLFormElement>) {
+      e.preventDefault();
+      try {
+        const { data } = await loginMutation({ variables: { input: { email, password } } });
+        if (data) {
+          await login(data.login.accessToken);
+          navigate(from, { replace: true });
+        }
+      } catch {
+        /* rendered below */
+      }
+    }
+
+    return (
+      <form className="card stack" onSubmit={onSubmit} style={{ maxWidth: 420 }}>
+        <h2>Log in</h2>
+        <input type="email" placeholder="Email" value={email} onChange={(e) => setEmail(e.target.value)} autoComplete="email" />
+        <input type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} autoComplete="current-password" />
+        <button type="submit" disabled={loading}>{loading ? 'Logging in…' : 'Log in'}</button>
+        {error && <p className="error">{errorMessage(error)}</p>}
+        <p className="muted">No account? <Link to="/register">Register</Link></p>
+      </form>
+    );
+  }
+</script>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/pages/RegisterPage.tsx">
+  import { useState, type FormEvent } from 'react';
+  import { useMutation } from '@apollo/client/react';
+  import { Link, useNavigate } from 'react-router';
+  import { useAuth } from '../auth/AuthContext';
+  import { REGISTER, type AuthPayloadData } from '../graphql/auth';
+  import { errorMessage } from '../lib/errors';
+
+  type RegisterData = { register: AuthPayloadData };
+  type RegisterVars = { input: { email: string; name: string; password: string } };
+
+  export function RegisterPage() {
+    const [form, setForm] = useState({ name: '', email: '', password: '' });
+    const { login } = useAuth();
+    const navigate = useNavigate();
+    const [register, { loading, error }] = useMutation<RegisterData, RegisterVars>(REGISTER);
+
+    async function onSubmit(e: FormEvent<HTMLFormElement>) {
+      e.preventDefault();
+      try {
+        const { data } = await register({ variables: { input: form } });
+        if (data) {
+          await login(data.register.accessToken);
+          navigate('/', { replace: true });
+        }
+      } catch {
+        /* rendered below */
+      }
+    }
+
+    const set = (key: keyof typeof form) => (e: { target: { value: string } }) =>
+      setForm((f) => ({ ...f, [key]: e.target.value }));
+
+    return (
+      <form className="card stack" onSubmit={onSubmit} style={{ maxWidth: 420 }}>
+        <h2>Create an account</h2>
+        <input placeholder="Name" value={form.name} onChange={set('name')} />
+        <input type="email" placeholder="Email" value={form.email} onChange={set('email')} />
+        <input type="password" placeholder="Password (8+ chars)" value={form.password} onChange={set('password')} />
+        <button type="submit" disabled={loading}>{loading ? 'Creating…' : 'Register'}</button>
+        {error && <p className="error">{errorMessage(error)}</p>}
+        <p className="muted">Have an account? <Link to="/login">Log in</Link></p>
+      </form>
+    );
+  }
+</script>
+
+<h2>5. Protecting routes</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/auth/RequireAuth.tsx">
+  import type { ReactNode } from 'react';
+  import { Navigate, useLocation } from 'react-router';
+  import { useAuth } from './AuthContext';
+
+  export function RequireAuth({ children }: { children: ReactNode }) {
+    const { user, loading } = useAuth();
+    const location = useLocation();
+
+    if (loading) return <p>Checking your session…</p>;
+    if (!user) return <Navigate to="/login" replace state={{ from: location.pathname }} />;
+    return children;
+  }
+</script>
+<div class="callout warn">
+  <strong class="title">Client-side guards are UX, not security</strong>
+  <p>Anyone can edit JavaScript in their browser. <code>RequireAuth</code> only decides what to <em>show</em>. The real protection is the server's <code>GqlAuthGuard</code> and ownership checks from Chapter 9.</p>
+</div>
+
+<h2>6. Pages</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/pages/HomePage.tsx">
+  import { useAuth } from '../auth/AuthContext';
+  import { NewPostForm } from '../components/NewPostForm';
+  import { PostList } from '../components/PostList';
+
+  export function HomePage() {
+    const { user } = useAuth();
+    return (
+      <>
+        <h1>Latest posts</h1>
+        {user && <NewPostForm />}
+        <PostList variables={{ take: 10 }} />
+      </>
+    );
+  }
+</script>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/pages/MyPostsPage.tsx">
+  import { useAuth } from '../auth/AuthContext';
+  import { PostList } from '../components/PostList';
+
+  export function MyPostsPage() {
+    const { user } = useAuth();
+    if (!user) return null; // RequireAuth guarantees a user; this satisfies TypeScript
+    return (
+      <>
+        <h1>My posts</h1>
+        <p className="muted">Signed in as {user.email}</p>
+        <PostList variables={{ take: 10, authorId: user.id }} />
+      </>
+    );
+  }
+</script>
+<p>Only show edit buttons to the author or an admin. Update <code>PostList</code> to pass <code>canEdit</code>:</p>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/components/PostList.tsx (changes)">
+  import { useAuth } from '../auth/AuthContext';
+
+  // inside PostList():
+    const { user } = useAuth();
+
+  // in the JSX:
+    {data?.posts.items.map((post) => (
+      <PostCard
+        key={post.id}
+        post={post}
+        canEdit={!!user && (user.id === post.author.id || user.role === 'ADMIN')}
+      />
+    ))}
+</script>
+
+<h2>7. Layout and routes</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/App.tsx">
+  import { BrowserRouter, Link, NavLink, Route, Routes } from 'react-router';
+  import { AuthProvider, useAuth } from './auth/AuthContext';
+  import { RequireAuth } from './auth/RequireAuth';
+  import { HomePage } from './pages/HomePage';
+  import { LoginPage } from './pages/LoginPage';
+  import { MyPostsPage } from './pages/MyPostsPage';
+  import { RegisterPage } from './pages/RegisterPage';
+
+  function TopNav() {
+    const { user, logout } = useAuth();
+    return (
+      <nav className="top">
+        <Link to="/"><strong>DevNotes</strong></Link>
+        <NavLink to="/">Home</NavLink>
+        {user && <NavLink to="/me">My posts</NavLink>}
+        <span className="spacer" />
+        {user ? (
+          <>
+            <span className="muted">Hi, {user.name}{user.role === 'ADMIN' ? ' (admin)' : ''}</span>
+            <button className="secondary" onClick={() => void logout()}>Log out</button>
+          </>
+        ) : (
+          <NavLink to="/login">Log in</NavLink>
+        )}
+      </nav>
+    );
+  }
+
+  export default function App() {
+    return (
+      <BrowserRouter>
+        <AuthProvider>
+          <TopNav />
+          <main className="container">
+            <Routes>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/login" element={<LoginPage />} />
+              <Route path="/register" element={<RegisterPage />} />
+              <Route path="/me" element={<RequireAuth><MyPostsPage /></RequireAuth>} />
+              <Route path="*" element={<p>Page not found.</p>} />
+            </Routes>
+          </main>
+        </AuthProvider>
+      </BrowserRouter>
+    );
+  }
+</script>
+<p><code>AuthProvider</code> uses <code>useQuery</code>, so it must sit <em>inside</em> <code>ApolloProvider</code>. It does, because <code>main.tsx</code> wraps <code>&lt;App /&gt;</code>.</p>
+
+<h2>8. Optional: handle expired tokens globally</h2>
+<p>If a token expires mid-session, every request fails with <code>UNAUTHENTICATED</code>. An error link can catch that once, for all operations:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/apollo.ts (additions)">
+  import { CombinedGraphQLErrors } from '@apollo/client';
+  import { ErrorLink } from '@apollo/client/link/error';
+  import { clearToken, getToken } from './auth/token';
+
+  const errorLink = new ErrorLink(({ error }) => {
+    if (
+      CombinedGraphQLErrors.is(error) &&
+      error.errors.some((e) => e.extensions?.code === 'UNAUTHENTICATED') &&
+      getToken()
+    ) {
+      clearToken();
+      window.dispatchEvent(new Event('auth:logout')); // AuthProvider listens for this
+    }
+  });
+
+  // and put it first in the chain:
+  //   link: ApolloLink.from([errorLink, authLink, httpLink]),
+</script>
+<p>Older Apollo Client 3 code uses <code>onError(({ graphQLErrors }) =&gt; …)</code> from the same package path. The idea is identical.</p>
+
+<h2>9. Try it</h2>
+<ol>
+  <li>Clear the temporary token: <code>localStorage.clear()</code> in the console, then reload.</li>
+  <li>Visit <code>/me</code>. You're redirected to <code>/login</code>.</li>
+  <li>Log in as <code>ada@example.com</code> / <code>password123</code>. You land back on <code>/me</code> with Ada's posts.</li>
+  <li>Edit buttons appear only on Ada's posts. Log in as <code>admin@example.com</code> and they appear everywhere.</li>
+  <li>Register a new user, create a post, log out. The cache is cleared and the edit buttons disappear.</li>
+</ol>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a post detail page at <code>/posts/:id</code></summary>
+<script type="text/x-code" data-lang="ts" data-file="client/src/graphql/posts.ts (add)">
+  export const GET_POST = gql`
+    query GetPost($id: ID!) {
+      post(id: $id) { ...PostCardFields content views }
+    }
+    ${POST_CARD_FIELDS}
+  `;
+  export type GetPostData = { post: (PostCardFields & { content: string; views: number }) | null };
+</script>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/pages/PostPage.tsx">
+  import { useQuery } from '@apollo/client/react';
+  import { useParams } from 'react-router';
+  import { GET_POST, type GetPostData } from '../graphql/posts';
+
+  export function PostPage() {
+    const { id = '' } = useParams();
+    const { data, loading, error } = useQuery<GetPostData, { id: string }>(GET_POST, { variables: { id } });
+    if (loading) return <p>Loading…</p>;
+    if (error) return <p className="error">{error.message}</p>;
+    if (!data?.post) return <p>Post not found.</p>;
+    const { post } = data;
+    return (
+      <article>
+        <h1>{post.title}</h1>
+        <p className="muted">by {post.author.name} · {post.views} views</p>
+        <p style={{ whiteSpace: 'pre-wrap' }}>{post.content}</p>
+      </article>
+    );
+  }
+</script>
+<p>Add <code>&lt;Route path="/posts/:id" element={&lt;PostPage /&gt;} /&gt;</code> and wrap card titles in <code>&lt;Link to={`/posts/${post.id}`}&gt;</code>. Clicking a card renders the title instantly because the post is already cached; only <code>content</code> and <code>views</code> are fetched.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> <code>resetStore()</code> vs <code>clearStore()</code>?</summary>
+<p>Both empty the cache. <code>resetStore()</code> then refetches all active queries (good after login). <code>clearStore()</code> doesn't refetch (good on logout, when there's nothing to fetch for).</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Hiding the edit button stops Ada editing Admin's post. True or false?</summary>
+<p>False. It only hides the button. Ada could still send the mutation from DevTools. The server's ownership check is what actually stops her.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

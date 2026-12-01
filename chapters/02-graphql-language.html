@@ -1,0 +1,386 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>2. The GraphQL Language · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="02-graphql-language">
+<main><article>
+
+<p class="eyebrow">Chapter 2</p>
+<h1>The GraphQL Language</h1>
+<p class="lead">Before writing a server, learn to read and write GraphQL itself: the type system (SDL) and the operation syntax clients send. This chapter is your language reference, so come back to it often.</p>
+<div class="chapter-meta"><span>⏱ 35 min</span><span>🧠 Concepts + syntax</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>Scalars, object types, enums, lists and nullability</li>
+    <li>Input types, interfaces and unions</li>
+    <li>Queries with arguments, variables, aliases and fragments</li>
+    <li>Directives, mutations, subscriptions and introspection</li>
+    <li>What a GraphQL response looks like, including errors</li>
+  </ul>
+</div>
+
+<h2>Part A: the type system (SDL)</h2>
+
+<h3>Built-in scalar types</h3>
+<p>Scalars are the leaves of every query: values with no sub-fields.</p>
+<table>
+  <thead><tr><th>Scalar</th><th>Meaning</th><th>Example</th></tr></thead>
+  <tbody>
+    <tr><td><code>Int</code></td><td>Signed 32-bit integer</td><td><code>42</code></td></tr>
+    <tr><td><code>Float</code></td><td>Double-precision number</td><td><code>3.14</code></td></tr>
+    <tr><td><code>String</code></td><td>UTF-8 text</td><td><code>"hello"</code></td></tr>
+    <tr><td><code>Boolean</code></td><td>true / false</td><td><code>true</code></td></tr>
+    <tr><td><code>ID</code></td><td>Unique identifier, serialized as a string</td><td><code>"a1b2"</code></td></tr>
+  </tbody>
+</table>
+<p>Servers can add <strong>custom scalars</strong> such as <code>DateTime</code> or <code>Email</code>. NestJS provides <code>DateTime</code> out of the box.</p>
+
+<h3>Object types and fields</h3>
+<script type="text/x-code" data-lang="graphql" data-file="schema.graphql">
+  type Post {
+    id: ID!
+    title: String!
+    content: String!
+    views: Int!
+    rating: Float
+    published: Boolean!
+    author: User!          # field that returns another object type
+  }
+</script>
+
+<h3>Nullability and lists: read this twice</h3>
+<p>In GraphQL, <strong>every field is nullable by default</strong>. Adding <code>!</code> makes it non-null. Combining <code>!</code> with lists gives four combinations:</p>
+<table>
+  <thead><tr><th>Type</th><th>The list can be null?</th><th>Items can be null?</th><th>Valid values</th></tr></thead>
+  <tbody>
+    <tr><td><code>[String]</code></td><td>yes</td><td>yes</td><td><code>null</code>, <code>[]</code>, <code>["a", null]</code></td></tr>
+    <tr><td><code>[String!]</code></td><td>yes</td><td>no</td><td><code>null</code>, <code>[]</code>, <code>["a"]</code></td></tr>
+    <tr><td><code>[String]!</code></td><td>no</td><td>yes</td><td><code>[]</code>, <code>["a", null]</code></td></tr>
+    <tr><td><code>[String!]!</code></td><td>no</td><td>no</td><td><code>[]</code>, <code>["a"]</code></td></tr>
+  </tbody>
+</table>
+<div class="callout tip">
+  <strong class="title">Rule of thumb</strong>
+  <p>Use <code>[Item!]!</code> for lists (an empty list instead of null). Make single-object lookups nullable, like <code>post(id: ID!): Post</code>, so "not found" can be <code>null</code>. If a non-null field's resolver fails, the null "bubbles up" to the nearest nullable parent, so don't mark everything <code>!</code>.</p>
+</div>
+
+<h3>Enums</h3>
+<script type="text/x-code" data-lang="graphql">
+  enum PostStatus {
+    DRAFT
+    PUBLISHED
+    ARCHIVED
+  }
+
+  type Post {
+    id: ID!
+    status: PostStatus!
+  }
+</script>
+
+<h3>The root types: Query, Mutation, Subscription</h3>
+<p>These special types are the entry points into your graph. Their fields can take <strong>arguments</strong>:</p>
+<script type="text/x-code" data-lang="graphql">
+  type Query {
+    posts(status: PostStatus, take: Int = 10): [Post!]!   # default value
+    post(id: ID!): Post
+    me: User
+  }
+
+  type Mutation {
+    createPost(input: CreatePostInput!): Post!
+    deletePost(id: ID!): Boolean!
+  }
+
+  type Subscription {
+    postAdded: Post!
+  }
+</script>
+
+<h3>Input types</h3>
+<p>Object types can only be <em>returned</em>. To <em>send</em> structured data (e.g. to a mutation) you need an <code>input</code> type. Input fields can only be scalars, enums or other inputs:</p>
+<script type="text/x-code" data-lang="graphql">
+  input CreatePostInput {
+    title: String!
+    content: String!
+    status: PostStatus = DRAFT
+  }
+</script>
+
+<h3>Interfaces</h3>
+<p>An interface is a set of fields that several types promise to have:</p>
+<script type="text/x-code" data-lang="graphql">
+  interface Node {
+    id: ID!
+  }
+
+  type User implements Node {
+    id: ID!
+    name: String!
+  }
+
+  type Post implements Node {
+    id: ID!
+    title: String!
+  }
+</script>
+
+<h3>Unions</h3>
+<p>A union says "this field returns one of these types", without requiring shared fields:</p>
+<script type="text/x-code" data-lang="graphql">
+  union SearchResult = User | Post
+
+  type Query {
+    search(term: String!): [SearchResult!]!
+  }
+</script>
+
+<h3>Descriptions and deprecation</h3>
+<script type="text/x-code" data-lang="graphql">
+  """
+  A blog post written by a user.
+  """
+  type Post {
+    "The headline shown in lists"
+    title: String!
+    body: String! @deprecated(reason: "Use `content` instead.")
+    content: String!
+  }
+</script>
+<p>Descriptions show up in IDE autocomplete. <code>@deprecated</code> is how GraphQL APIs evolve without version numbers: old clients keep working while new ones move to the new field.</p>
+
+<h2>Part B: operations (what clients send)</h2>
+
+<h3>A basic query</h3>
+<script type="text/x-code" data-lang="graphql">
+  query {
+    posts {
+      id
+      title
+    }
+  }
+</script>
+<p>The <code>query</code> keyword is optional for anonymous queries (<code>{ posts { id } }</code> works), but always <strong>name your operations</strong>. Names show up in logs, DevTools and caches:</p>
+<script type="text/x-code" data-lang="graphql">
+  query GetPosts {
+    posts {
+      id
+      title
+    }
+  }
+</script>
+
+<h3>Arguments</h3>
+<script type="text/x-code" data-lang="graphql">
+  query {
+    post(id: "42") {
+      title
+    }
+    posts(status: PUBLISHED, take: 5) {   # enum values are written without quotes
+      title
+    }
+  }
+</script>
+
+<h3>Variables: never build queries with string concatenation</h3>
+<p>Hard-coding values in the query text is fine for experiments. Real apps declare <strong>variables</strong> and send their values separately as JSON:</p>
+<script type="text/x-code" data-lang="graphql" data-file="Operation">
+  query GetPost($id: ID!, $withAuthor: Boolean = true) {
+    post(id: $id) {
+      title
+      author @include(if: $withAuthor) {
+        name
+      }
+    }
+  }
+</script>
+<script type="text/x-code" data-lang="json" data-file="Variables">
+  { "id": "42", "withAuthor": false }
+</script>
+<p>What travels over HTTP is a single JSON body:</p>
+<script type="text/x-code" data-lang="json" data-file="POST /graphql body">
+  {
+    "operationName": "GetPost",
+    "query": "query GetPost($id: ID!, $withAuthor: Boolean = true) { post(id: $id) { title author @include(if: $withAuthor) { name } } }",
+    "variables": { "id": "42", "withAuthor": false }
+  }
+</script>
+<div class="callout warn">
+  <strong class="title">Why variables matter</strong>
+  <p>Variables are type-checked by the server, avoid injection bugs, and keep the query text constant. A constant query text is what makes caching and persisted queries possible.</p>
+</div>
+
+<h3>Aliases</h3>
+<p>You can't request the same field twice with different arguments unless you rename one. Aliases rename fields in the response:</p>
+<script type="text/x-code" data-lang="graphql">
+  query {
+    drafts: posts(status: DRAFT) { id title }
+    published: posts(status: PUBLISHED) { id title }
+  }
+</script>
+<script type="text/x-code" data-lang="json" data-file="Response">
+  { "data": { "drafts": [ … ], "published": [ … ] } }
+</script>
+
+<h3>Fragments: reusable selections</h3>
+<script type="text/x-code" data-lang="graphql">
+  fragment PostCard on Post {
+    id
+    title
+    author { name }
+  }
+
+  query Home {
+    featured: post(id: "1") { ...PostCard }
+    posts { ...PostCard createdAt }
+  }
+</script>
+<p>Fragments keep components and their data needs together. A <code>PostCard</code> React component can own the <code>PostCard</code> fragment.</p>
+
+<h3>Inline fragments (for unions and interfaces)</h3>
+<script type="text/x-code" data-lang="graphql">
+  query Search {
+    search(term: "graph") {
+      __typename           # tells you which concrete type came back
+      ... on User { id name }
+      ... on Post { id title }
+    }
+  }
+</script>
+
+<h3>Directives: @include and @skip</h3>
+<script type="text/x-code" data-lang="graphql">
+  query Profile($full: Boolean!) {
+    me {
+      name
+      email @include(if: $full)
+      posts @skip(if: $full) { id }
+    }
+  }
+</script>
+
+<h3>Mutations</h3>
+<p>Mutations look like queries but change data. Always select fields from the result, so the client cache can update itself:</p>
+<script type="text/x-code" data-lang="graphql">
+  mutation CreatePost($input: CreatePostInput!) {
+    createPost(input: $input) {
+      id
+      title
+      status
+    }
+  }
+</script>
+<script type="text/x-code" data-lang="json" data-file="Variables">
+  { "input": { "title": "Hello", "content": "My first post" } }
+</script>
+<p>If one operation contains several mutation fields, they run <strong>one after another</strong> in order. Query fields may run in parallel.</p>
+
+<h3>Subscriptions</h3>
+<script type="text/x-code" data-lang="graphql">
+  subscription OnPostAdded {
+    postAdded {
+      id
+      title
+      author { name }
+    }
+  }
+</script>
+<p>A subscription opens a long-lived connection (usually a WebSocket). The server pushes a result every time the event fires.</p>
+
+<h2>Part C: responses and errors</h2>
+<p>Every response is JSON with <code>data</code>, <code>errors</code>, or both. GraphQL allows <strong>partial success</strong>:</p>
+<script type="text/x-code" data-lang="json" data-file="Partial error response">
+  {
+    "data": {
+      "post": null,
+      "posts": [{ "id": "1", "title": "Hello" }]
+    },
+    "errors": [
+      {
+        "message": "Post with id 999 not found",
+        "path": ["post"],
+        "locations": [{ "line": 2, "column": 3 }],
+        "extensions": { "code": "NOT_FOUND" }
+      }
+    ]
+  }
+</script>
+<ul>
+  <li><code>path</code> tells you which field failed.</li>
+  <li><code>extensions.code</code> is a machine-readable code your UI can branch on.</li>
+  <li>Most servers still answer with HTTP <code>200</code> even when <code>errors</code> is present. Check the body, not just the status code.</li>
+</ul>
+
+<h2>Part D: introspection</h2>
+<p>A GraphQL API can describe itself. This query asks for every type name:</p>
+<script type="text/x-code" data-lang="graphql">
+  query {
+    __schema {
+      types { name kind }
+    }
+    __type(name: "Post") {
+      fields { name type { name kind } }
+    }
+  }
+</script>
+<p>Introspection powers autocomplete in Apollo Sandbox and VS Code, and code generators. In production you'll often turn it off (Chapter 20).</p>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Write SDL for a <code>Comment</code> type and a mutation to add one</summary>
+<p>A comment has an id, text, creation date (use a <code>DateTime</code> scalar), belongs to a post and has an author.</p>
+<script type="text/x-code" data-lang="graphql" data-file="Solution">
+  scalar DateTime
+
+  type Comment {
+    id: ID!
+    text: String!
+    createdAt: DateTime!
+    post: Post!
+    author: User!
+  }
+
+  input AddCommentInput {
+    postId: ID!
+    text: String!
+  }
+
+  type Mutation {
+    addComment(input: AddCommentInput!): Comment!
+  }
+</script>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Fetch the 3 newest drafts and 3 newest published posts in one request, reusing a fragment</summary>
+<script type="text/x-code" data-lang="graphql" data-file="Solution">
+  fragment PostFields on Post { id title createdAt }
+
+  query Dashboard($take: Int = 3) {
+    drafts: posts(status: DRAFT, take: $take) { ...PostFields }
+    published: posts(status: PUBLISHED, take: $take) { ...PostFields }
+  }
+</script>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Can a field of an <code>input</code> type be an object type like <code>User</code>?</summary>
+<p>No. Input types may only contain scalars, enums, and other input types. That's why GraphQL has separate <code>type</code> and <code>input</code> keywords.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> A field is <code>[Post!]!</code>. Is returning <code>null</code> allowed? <code>[]</code>?</summary>
+<p><code>null</code> is not allowed (outer <code>!</code>). <code>[]</code> is fine: an empty list is a non-null list with no null items.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> When do you need an alias?</summary>
+<p>When you request the same field more than once with different arguments in the same selection set, or when you just want a different key name in the response.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

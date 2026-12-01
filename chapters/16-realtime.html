@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>16. Real-time UI with Subscriptions · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="16-realtime">
+<main><article>
+
+<p class="eyebrow">Chapter 16</p>
+<h1>Real-time UI with Subscriptions</h1>
+<p class="lead">Connect React to the server's <code>postAdded</code> subscription. You'll route subscriptions over WebSockets and everything else over HTTP, and show a "new posts" banner that refreshes the feed when clicked.</p>
+<div class="chapter-meta"><span>⏱ 35 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>How to create a <code>GraphQLWsLink</code> with auth <code>connectionParams</code></li>
+    <li>How to split traffic between WebSocket and HTTP links</li>
+    <li>How <code>useSubscription</code> works and where to react to events</li>
+    <li>How to refresh lists safely by evicting a cached field</li>
+  </ul>
+</div>
+
+<h2>1. Install</h2>
+<script type="text/x-code" data-lang="bash">
+  npm i graphql-ws
+</script>
+
+<h2>2. The complete Apollo client</h2>
+<p>Here's the full <code>apollo.ts</code>, including the error link from the previous chapter. Replace the file:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/apollo.ts">
+  import { ApolloClient, ApolloLink, CombinedGraphQLErrors, HttpLink, InMemoryCache } from '@apollo/client';
+  import { ErrorLink } from '@apollo/client/link/error';
+  import { GraphQLWsLink } from '@apollo/client/link/subscriptions';
+  import { getMainDefinition } from '@apollo/client/utilities';
+  import { OperationTypeNode } from 'graphql';
+  import { createClient } from 'graphql-ws';
+  import { clearToken, getToken } from './auth/token';
+
+  export const GRAPHQL_HTTP_URL: string =
+    import.meta.env.VITE_GRAPHQL_URL ?? 'http://localhost:3000/graphql';
+  export const GRAPHQL_WS_URL: string =
+    import.meta.env.VITE_GRAPHQL_WS_URL ?? GRAPHQL_HTTP_URL.replace(/^http/, 'ws');
+
+  // ---------- HTTP: queries & mutations ----------
+  const httpLink = new HttpLink({ uri: GRAPHQL_HTTP_URL });
+
+  const authLink = new ApolloLink((operation, forward) => {
+    const token = getToken();
+    operation.setContext(({ headers = {} }) => ({
+      headers: { ...headers, ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    }));
+    return forward(operation);
+  });
+
+  const errorLink = new ErrorLink(({ error }) => {
+    if (
+      CombinedGraphQLErrors.is(error) &&
+      error.errors.some((e) => e.extensions?.code === 'UNAUTHENTICATED') &&
+      getToken()
+    ) {
+      clearToken();
+      window.dispatchEvent(new Event('auth:logout'));
+    }
+  });
+
+  // ---------- WebSocket: subscriptions ----------
+  export const wsClient = createClient({
+    url: GRAPHQL_WS_URL,
+    // a function, so the CURRENT token is read each time the socket (re)connects
+    connectionParams: () => {
+      const token = getToken();
+      return token ? { authorization: `Bearer ${token}` } : {};
+    },
+    retryAttempts: Infinity,
+    shouldRetry: () => true,
+  });
+
+  const wsLink = new GraphQLWsLink(wsClient);
+
+  // ---------- Route each operation to the right transport ----------
+  const splitLink = ApolloLink.split(
+    ({ query }) => {
+      const def = getMainDefinition(query);
+      return def.kind === 'OperationDefinition' && def.operation === OperationTypeNode.SUBSCRIPTION;
+    },
+    wsLink, // true  → subscriptions over WebSocket
+    ApolloLink.from([authLink, httpLink]), // false → everything else over HTTP
+  );
+
+  export const client = new ApolloClient({
+    link: ApolloLink.from([errorLink, splitLink]),
+    cache: new InMemoryCache(),
+  });
+</script>
+<figure class="diagram">
+<svg viewBox="0 0 720 170" role="img" aria-label="Operations pass through the error link, then a split: subscriptions go to the WebSocket link, queries and mutations go through the auth link to the HTTP link">
+  <defs><marker id="a16" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="d-arrow-accent"/></marker></defs>
+  <rect x="10" y="60" width="120" height="50" rx="10" class="d-box"/><text x="30" y="90" class="d-text">operation</text>
+  <path d="M132 85 H 168" class="d-line-accent" marker-end="url(#a16)"/>
+  <rect x="170" y="60" width="120" height="50" rx="10" class="d-box-accent"/><text x="190" y="90" class="d-text">errorLink</text>
+  <path d="M292 85 H 328" class="d-line-accent" marker-end="url(#a16)"/>
+  <rect x="330" y="60" width="90" height="50" rx="10" class="d-box-accent"/><text x="355" y="90" class="d-text">split</text>
+  <path d="M422 75 L 478 35" class="d-line-accent" marker-end="url(#a16)"/>
+  <path d="M422 95 L 478 135" class="d-line-accent" marker-end="url(#a16)"/>
+  <text x="430" y="40" class="d-sub">subscription</text>
+  <text x="430" y="148" class="d-sub">query / mutation</text>
+  <rect x="480" y="10" width="230" height="46" rx="10" class="d-box"/><text x="498" y="38" class="d-mono">wsLink → ws://…/graphql</text>
+  <rect x="480" y="114" width="230" height="46" rx="10" class="d-box"/><text x="498" y="142" class="d-mono">authLink → httpLink</text>
+</svg>
+<figcaption>Every operation passes through the error link, then goes to the right transport.</figcaption>
+</figure>
+
+<h2>3. Subscription document</h2>
+<script type="text/x-code" data-lang="ts" data-file="client/src/graphql/posts.ts (add)">
+  export const POST_ADDED = gql`
+    subscription OnPostAdded {
+      postAdded { id title author { id name } }
+    }
+  `;
+  export type PostAddedData = {
+    postAdded: { id: string; title: string; author: { id: string; name: string } };
+  };
+</script>
+
+<h2>4. A "new posts" banner</h2>
+<p>When a post arrives we don't shove it into the list (which would make content jump while the user reads). We show a banner like Twitter or Slack, and refresh when the user clicks:</p>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/components/NewPostsBanner.tsx">
+  import { useState } from 'react';
+  import { useApolloClient, useSubscription } from '@apollo/client/react';
+  import { useAuth } from '../auth/AuthContext';
+  import { POST_ADDED, type PostAddedData } from '../graphql/posts';
+
+  export function NewPostsBanner() {
+    const client = useApolloClient();
+    const { user } = useAuth();
+    const [pending, setPending] = useState<PostAddedData['postAdded'][]>([]);
+
+    useSubscription<PostAddedData>(POST_ADDED, {
+      onData: ({ data }) => {
+        const post = data.data?.postAdded;
+        // ignore our own posts: the create mutation already refreshed the list
+        if (post && post.author.id !== user?.id) {
+          setPending((list) => [post, ...list]);
+        }
+      },
+    });
+
+    if (pending.length === 0) return null;
+
+    function showNewPosts() {
+      // Drop every cached `posts(...)` list. Active queries notice the
+      // missing data and refetch automatically.
+      client.cache.evict({ id: 'ROOT_QUERY', fieldName: 'posts' });
+      client.cache.gc();
+      setPending([]);
+    }
+
+    return (
+      <div className="banner" role="status">
+        <span style={{ flex: 1 }}>
+          {pending.length === 1
+            ? `New post: “${pending[0].title}” by ${pending[0].author.name}`
+            : `${pending.length} new posts`}
+        </span>
+        <button onClick={showNewPosts}>Show</button>
+      </div>
+    );
+  }
+</script>
+<p>Add it to the home page, above the list:</p>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/pages/HomePage.tsx">
+  import { useAuth } from '../auth/AuthContext';
+  import { NewPostForm } from '../components/NewPostForm';
+  import { NewPostsBanner } from '../components/NewPostsBanner';
+  import { PostList } from '../components/PostList';
+
+  export function HomePage() {
+    const { user } = useAuth();
+    return (
+      <>
+        <h1>Latest posts</h1>
+        {user && <NewPostForm />}
+        <NewPostsBanner />
+        <PostList variables={{ take: 10 }} />
+      </>
+    );
+  }
+</script>
+
+<h2>5. Try it with two browsers</h2>
+<ol class="steps">
+  <li>Open <a href="http://localhost:5173" target="_blank" rel="noopener">localhost:5173</a> in a normal window, logged in as <strong>Ada</strong>.</li>
+  <li>Open it in a private/incognito window (separate <code>localStorage</code>) and log in as <strong>Admin</strong>.</li>
+  <li>As Admin, create a <em>published</em> post. Ada's window shows the banner within a fraction of a second. Click <em>Show</em>.</li>
+  <li>DevTools → Network → <em>WS</em> shows the <code>graphql</code> socket. Click it to watch the <code>connection_init</code>, <code>subscribe</code> and <code>next</code> messages.</li>
+</ol>
+
+<h2>6. Other ways to use subscription data</h2>
+<table>
+  <thead><tr><th>Approach</th><th>How</th><th>When</th></tr></thead>
+  <tbody>
+    <tr><td>Banner + refetch (ours)</td><td><code>onData</code> → local state → evict on click</td><td>Feeds where content shouldn't jump</td></tr>
+    <tr><td>Render directly</td><td><code>const { data } = useSubscription(...)</code> and render <code>data</code></td><td>Live counters, "user is typing", notifications</td></tr>
+    <tr><td>Write into a list</td><td><code>subscribeToMore</code> from <code>useQuery</code>, or <code>cache.modify</code> in <code>onData</code></td><td>Chat messages, live comments</td></tr>
+    <tr><td>No subscription at all</td><td><code>useQuery(..., {'{'} pollInterval: 15000 {'}'})</code></td><td>Data that changes every few minutes; simplest to run</td></tr>
+  </tbody>
+</table>
+
+<h2>7. Re-authenticating the socket</h2>
+<p><code>connectionParams</code> is read when the socket <em>connects</em>. If you add guarded subscriptions, the socket must reconnect after login or logout to pick up the new token. Add this to <code>login</code> and <code>logout</code> in <code>AuthContext</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/auth/AuthContext.tsx (inside login and logout)">
+  import { wsClient } from '../apollo';
+
+  // forces graphql-ws to close the socket; it reconnects (retryAttempts) with the new token
+  wsClient.terminate();
+</script>
+<p>Our <code>postAdded</code> subscription is public, so this is optional for now.</p>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Live-update a post's detail page with <code>postUpdated</code></summary>
+<p>If you built the server's <code>postUpdated(id)</code> subscription (Chapter 11 exercise) and the <code>PostPage</code> (Chapter 15 exercise), subscribe on the detail page:</p>
+<script type="text/x-code" data-lang="tsx" data-file="PostPage.tsx">
+  const POST_UPDATED = gql`
+    subscription OnPostUpdated($id: ID!) {
+      postUpdated(id: $id) { id title content status }
+    }
+  `;
+
+  // inside PostPage: no onData needed. The result has id + fields,
+  // so normalization updates Post:id and the page re-renders by itself.
+  useSubscription(POST_UPDATED, { variables: { id } });
+</script>
+<p>Edit the post from another window and watch this page change.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why is <code>connectionParams</code> a function instead of an object?</summary>
+<p>An object would capture the token at startup. A function is called on every (re)connect, so it always sends the current token.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why does <code>cache.evict({'{'} fieldName: 'posts' {'}'})</code> cause a refetch?</summary>
+<p>Active <code>useQuery</code> hooks watch the cache. When a field they need disappears, the data is incomplete, so Apollo fetches it from the network again.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

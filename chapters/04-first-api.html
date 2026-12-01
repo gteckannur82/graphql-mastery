@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>4. Your First GraphQL API · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="04-first-api">
+<main><article>
+
+<p class="eyebrow">Chapter 4</p>
+<h1>Your First GraphQL API</h1>
+<p class="lead">Add GraphQL to the NestJS app, write your first resolver, and query it from Apollo Sandbox and the terminal. By the end of this chapter you'll have a working <code>/graphql</code> endpoint.</p>
+<div class="chapter-meta"><span>⏱ 25 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>Which packages NestJS needs for GraphQL</li>
+    <li>How to configure <code>GraphQLModule</code> with the Apollo driver</li>
+    <li>Code-first vs schema-first, and why we use code-first</li>
+    <li>How to write a <code>@Query</code> with arguments</li>
+    <li>Three ways to send queries: Sandbox, terminal, and <code>fetch</code></li>
+  </ul>
+</div>
+
+<h2>1. Install the GraphQL packages</h2>
+<p>In the <code>server/</code> folder:</p>
+<script type="text/x-code" data-lang="bash">
+  npm i @nestjs/graphql @nestjs/apollo @apollo/server @as-integrations/express5 graphql
+</script>
+<table>
+  <thead><tr><th>Package</th><th>Role</th></tr></thead>
+  <tbody>
+    <tr><td><code>graphql</code></td><td>The reference GraphQL implementation (parser, validator, executor)</td></tr>
+    <tr><td><code>@apollo/server</code></td><td>The GraphQL HTTP server</td></tr>
+    <tr><td><code>@as-integrations/express5</code></td><td>Connects Apollo Server to Express 5, which NestJS 11 uses</td></tr>
+    <tr><td><code>@nestjs/graphql</code></td><td>Decorators (<code>@Resolver</code>, <code>@Query</code>, <code>@ObjectType</code>…) and schema generation</td></tr>
+    <tr><td><code>@nestjs/apollo</code></td><td>The driver that plugs Apollo Server into Nest</td></tr>
+  </tbody>
+</table>
+
+<h2>2. Code-first vs schema-first</h2>
+<p>NestJS supports two ways to define a schema:</p>
+<table>
+  <thead><tr><th></th><th>Code-first (we use this)</th><th>Schema-first</th></tr></thead>
+  <tbody>
+    <tr><td>You write</td><td>TypeScript classes with decorators</td><td><code>.graphql</code> SDL files</td></tr>
+    <tr><td>Nest generates</td><td>The SDL file (<code>schema.gql</code>)</td><td>TypeScript typings</td></tr>
+    <tr><td>Single source of truth</td><td>Your TS classes, so types and schema never drift</td><td>The SDL</td></tr>
+    <tr><td>Good for</td><td>TypeScript-heavy teams, fast iteration</td><td>Design-first teams, sharing SDL with other languages</td></tr>
+  </tbody>
+</table>
+<p>Code-first means one class can be both your TypeScript type <em>and</em> your GraphQL type, and later even your database entity.</p>
+
+<h2>3. Register the GraphQL module</h2>
+<p>Replace <code>src/app.module.ts</code> with:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts">
+  import { Module } from '@nestjs/common';
+  import { GraphQLModule } from '@nestjs/graphql';
+  import { ApolloDriver, ApolloDriverConfig } from '@nestjs/apollo';
+  import { ApolloServerPluginLandingPageLocalDefault } from '@apollo/server/plugin/landingPage/default';
+  import { join } from 'path';
+  import { AppController } from './app.controller.js';
+  import { AppService } from './app.service.js';
+  import { AppResolver } from './app.resolver.js';
+
+  @Module({
+    imports: [
+      GraphQLModule.forRoot<ApolloDriverConfig>({
+        driver: ApolloDriver,
+        // code-first: generate the SDL from our decorators into this file
+        autoSchemaFile: join(process.cwd(), 'src/schema.gql'),
+        sortSchema: true,
+        // use Apollo Sandbox instead of the old GraphQL Playground
+        playground: false,
+        plugins: [ApolloServerPluginLandingPageLocalDefault()],
+      }),
+    ],
+    controllers: [AppController],
+    providers: [AppService, AppResolver],
+  })
+  export class AppModule {}
+</script>
+
+<h2>4. Write your first resolver</h2>
+<p>Create <code>src/app.resolver.ts</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/app.resolver.ts">
+  import { Args, Int, Query, Resolver } from '@nestjs/graphql';
+
+  @Resolver()
+  export class AppResolver {
+    // becomes:  hello(name: String! = "world"): String!
+    @Query(() => String, { description: 'A friendly greeting' })
+    hello(@Args('name', { defaultValue: 'world' }) name: string): string {
+      return `Hello, ${name}!`;
+    }
+
+    // becomes:  add(a: Int!, b: Int!): Int!
+    @Query(() => Int)
+    add(
+      @Args('a', { type: () => Int }) a: number,
+      @Args('b', { type: () => Int }) b: number,
+    ): number {
+      return a + b;
+    }
+
+    // becomes:  serverTime: DateTime!
+    @Query(() => Date)
+    serverTime(): Date {
+      return new Date();
+    }
+  }
+</script>
+
+<div class="callout note">
+  <strong class="title">Why <code>() =&gt; Int</code>?</strong>
+  <p>TypeScript has only <code>number</code>, but GraphQL distinguishes <code>Int</code> and <code>Float</code>. Without a hint, Nest maps <code>number</code> to <code>Float</code>. The arrow function form (<code>() =&gt; Int</code>) is also how you refer to classes that may not be defined yet, which avoids circular-import problems.</p>
+</div>
+
+<p>Save. Your <code>npm run start:dev</code> terminal should restart without errors, and a new file appears:</p>
+<script type="text/x-code" data-lang="graphql" data-file="src/schema.gql (generated, don't edit)">
+  # ------------------------------------------------------
+  # THIS FILE WAS AUTOMATICALLY GENERATED (DO NOT MODIFY)
+  # ------------------------------------------------------
+
+  """
+  A date-time string at UTC, such as 2019-12-03T09:54:33Z, compliant with the date-time format.
+  """
+  scalar DateTime
+
+  type Query {
+    add(a: Int!, b: Int!): Int!
+
+    """A friendly greeting"""
+    hello(name: String! = "world"): String!
+    serverTime: DateTime!
+  }
+</script>
+<p>You wrote TypeScript and Nest wrote the schema. Open this file whenever you want to see what your API looks like to clients.</p>
+
+<h2>5. Query it in Apollo Sandbox</h2>
+<p>Open <a href="http://localhost:3000/graphql" target="_blank" rel="noopener">http://localhost:3000/graphql</a> in your browser. You'll see Apollo Sandbox, an IDE for your API. Paste this into the Operation panel and press <strong>Run</strong>:</p>
+<script type="text/x-code" data-lang="graphql">
+  query FirstSteps {
+    hello
+    greetAda: hello(name: "Ada")
+    add(a: 2, b: 40)
+    serverTime
+  }
+</script>
+<script type="text/x-code" data-lang="json" data-file="Response">
+  {
+    "data": {
+      "hello": "Hello, world!",
+      "greetAda": "Hello, Ada!",
+      "add": 42,
+      "serverTime": "2026-12-01T10:15:30.000Z"
+    }
+  }
+</script>
+<p>Try typing inside the braces and press <kbd>Ctrl</kbd>+<kbd>Space</kbd>. Autocomplete comes from introspection. Also open the <strong>Schema</strong> tab on the left to browse your types.</p>
+
+<div class="callout warn">
+  <strong class="title">Sandbox needs internet</strong>
+  <p>The Sandbox UI loads from Apollo's CDN. Offline? Use the terminal methods below.</p>
+</div>
+
+<h2>6. Query it from the terminal</h2>
+<p>GraphQL is plain HTTP, so any HTTP client works.</p>
+<p><strong>PowerShell (Windows):</strong></p>
+<script type="text/x-code" data-lang="powershell">
+  Invoke-RestMethod -Uri http://localhost:3000/graphql -Method Post -ContentType 'application/json' -Body '{"query":"{ hello(name: \"Nest\") add(a: 1, b: 2) }"}' | ConvertTo-Json
+</script>
+<p><strong>bash / macOS / Git Bash:</strong></p>
+<script type="text/x-code" data-lang="bash">
+  curl -s http://localhost:3000/graphql \
+    -H "Content-Type: application/json" \
+    -d '{"query":"query($n: String!){ hello(name: $n) }","variables":{"n":"Nest"}}'
+</script>
+<p><strong>Browser console / Node 18+:</strong></p>
+<script type="text/x-code" data-lang="js">
+  const res = await fetch('http://localhost:3000/graphql', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      query: 'query Add($a: Int!, $b: Int!) { add(a: $a, b: $b) }',
+      variables: { a: 20, b: 22 },
+    }),
+  });
+  console.log(await res.json()); // { data: { add: 42 } }
+</script>
+
+<div class="callout danger">
+  <strong class="title">"This operation has been blocked as a potential CSRF"</strong>
+  <p>Apollo Server blocks requests that a browser could send cross-site without a preflight check. Always send <code>Content-Type: application/json</code> (or an <code>apollo-require-preflight: true</code> header) and the request will go through.</p>
+</div>
+
+<h2>7. See validation in action</h2>
+<p>Send a query with a typo:</p>
+<script type="text/x-code" data-lang="graphql">
+  { helo }
+</script>
+<script type="text/x-code" data-lang="json" data-file="Response">
+  {
+    "errors": [
+      {
+        "message": "Cannot query field \"helo\" on type \"Query\". Did you mean \"hello\"?",
+        "locations": [{ "line": 1, "column": 3 }],
+        "extensions": { "code": "GRAPHQL_VALIDATION_FAILED" }
+      }
+    ]
+  }
+</script>
+<p>Your resolver code never ran. The schema protected it. Now try <code>add(a: "two", b: 2)</code> and read the error.</p>
+
+<h2>8. Optional: the GraphQL CLI plugin</h2>
+<p>Nest has a compiler plugin that reads your TypeScript types and adds <code>@Field()</code> decorators automatically. It cuts boilerplate, but while learning it's clearer to write decorators yourself, which is what this guide does. To enable it later, edit <code>nest-cli.json</code>:</p>
+<script type="text/x-code" data-lang="json" data-file="nest-cli.json">
+  {
+    "$schema": "https://json.schemastore.org/nest-cli",
+    "collection": "@nestjs/schematics",
+    "sourceRoot": "src",
+    "compilerOptions": {
+      "deleteOutDir": true,
+      "plugins": ["@nestjs/graphql"]
+    }
+  }
+</script>
+
+<h2>For reference: the schema-first version</h2>
+<p>You won't use this, but here is the same API written schema-first, so you'll recognize it in other codebases:</p>
+<script type="text/x-code" data-lang="graphql" data-file="src/app.graphql">
+  type Query {
+    hello(name: String = "world"): String!
+  }
+</script>
+<script type="text/x-code" data-lang="ts" data-file="app.module.ts (schema-first variant)">
+  GraphQLModule.forRoot<ApolloDriverConfig>({
+    driver: ApolloDriver,
+    typePaths: ['./**/*.graphql'],
+  });
+
+  // resolver: names must match the SDL
+  @Resolver()
+  export class AppResolver {
+    @Query()
+    hello(@Args('name') name: string) {
+      return `Hello, ${name}!`;
+    }
+  }
+</script>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a <code>randomNumber(max: Int = 100): Int!</code> query</summary>
+<script type="text/x-code" data-lang="ts" data-file="src/app.resolver.ts (add inside the class)">
+  @Query(() => Int)
+  randomNumber(
+    @Args('max', { type: () => Int, defaultValue: 100 }) max: number,
+  ): number {
+    return Math.floor(Math.random() * (max + 1));
+  }
+</script>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Add a <code>shout(text: String!): String!</code> query that upper-cases the text</summary>
+<script type="text/x-code" data-lang="ts" data-file="Solution">
+  @Query(() => String)
+  shout(@Args('text') text: string): string {
+    return text.toUpperCase() + '!';
+  }
+</script>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Where does <code>src/schema.gql</code> come from, and should you edit it?</summary>
+<p>Nest generates it from your decorators on every start (<code>autoSchemaFile</code>). Don't edit it. Change your TypeScript classes instead. Do commit it, though: the frontend's codegen will read it in Chapter 17.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> A TypeScript <code>number</code> argument without a type hint becomes which GraphQL type?</summary>
+<p><code>Float</code>. Use <code>{ type: () =&gt; Int }</code> when you mean integers.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/powershell.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

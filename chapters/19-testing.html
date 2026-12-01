@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>19. Testing Backend &amp; Frontend · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="19-testing">
+<main><article>
+
+<p class="eyebrow">Chapter 19</p>
+<h1>Testing Backend &amp; Frontend</h1>
+<p class="lead">Write unit tests for resolvers and services with mocked dependencies, end-to-end tests that send real GraphQL requests to an in-memory database, and React tests with Apollo's <code>MockedProvider</code>.</p>
+<div class="chapter-meta"><span>⏱ 50 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>Nest's <code>Test.createTestingModule</code> with mocked providers</li>
+    <li>Testing business rules (ownership) in services</li>
+    <li>E2E GraphQL tests with supertest and an in-memory SQLite database</li>
+    <li>Vitest + Testing Library for React, and <code>MockedProvider</code> for Apollo</li>
+  </ul>
+</div>
+
+<h2>What to test where</h2>
+<table>
+  <thead><tr><th>Layer</th><th>Test type</th><th>Example</th></tr></thead>
+  <tbody>
+    <tr><td>Services</td><td>Unit (mock the repository)</td><td>"non-owner can't update a post"</td></tr>
+    <tr><td>Resolvers</td><td>Unit (mock the service)</td><td>"publishes an event for published posts"</td></tr>
+    <tr><td>Whole API</td><td>E2E (real HTTP, real schema, in-memory DB)</td><td>"login → createPost → appears in posts"</td></tr>
+    <tr><td>React components</td><td>Component tests (mocked GraphQL)</td><td>"shows the server error on bad login"</td></tr>
+  </tbody>
+</table>
+
+<h2>Part A: backend (Vitest, already set up by Nest)</h2>
+<p>NestJS 12 projects come with <strong>Vitest</strong>. Test globals (<code>describe</code>, <code>it</code>, <code>expect</code>, <code>vi</code>) are enabled, so you don't import them. If you've used Jest before, it's the same API with <code>vi.fn()</code> in place of <code>jest.fn()</code>.</p>
+
+<h3>0. One-time fix: a single copy of <code>graphql</code></h3>
+<p>The <code>graphql</code> package ships both a CommonJS and an ES-module build. Nest loads the CommonJS one, while Vite (which runs Vitest) prefers the ESM one, so tests end up with <em>two</em> copies of <code>graphql</code>. Custom scalars then break with <em>Cannot determine a GraphQL input type for "color"</em>. Point both test configs at the same file:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/vitest.config.ts">
+  import { defineConfig } from 'vitest/config';
+
+  export default defineConfig({
+    resolve: {
+      tsconfigPaths: true,
+      // use the same CommonJS copy of `graphql` that Nest loads
+      alias: [{ find: /^graphql$/, replacement: 'graphql/index.js' }],
+    },
+    test: {
+      globals: true,
+      root: './',
+      include: ['**/*.spec.ts'],
+    },
+  });
+</script>
+
+<h3>1. Service unit test</h3>
+<script type="text/x-code" data-lang="ts" data-file="server/src/posts/posts.service.spec.ts">
+  import { ForbiddenException, NotFoundException } from '@nestjs/common';
+  import { Test } from '@nestjs/testing';
+  import { getRepositoryToken } from '@nestjs/typeorm';
+  import { Role } from '../users/role.enum.js';
+  import { Post } from './post.entity.js';
+  import { PostsService } from './posts.service.js';
+
+  describe('PostsService', () => {
+    let service: PostsService;
+    const repo = {
+      findOneBy: vi.fn(),
+      save: vi.fn((p: Post) => Promise.resolve(p)),
+      delete: vi.fn(),
+    };
+
+    beforeEach(async () => {
+      vi.clearAllMocks();
+      const moduleRef = await Test.createTestingModule({
+        providers: [
+          PostsService,
+          { provide: getRepositoryToken(Post), useValue: repo }, // replaces @InjectRepository(Post)
+        ],
+      }).compile();
+      service = moduleRef.get(PostsService);
+    });
+
+    const ada = { sub: 'ada-id', email: 'ada@example.com', role: Role.USER };
+    const admin = { sub: 'admin-id', email: 'admin@example.com', role: Role.ADMIN };
+
+    it('lets the author update their post', async () => {
+      repo.findOneBy.mockResolvedValue({ id: 'p1', authorId: 'ada-id', title: 'Old' });
+      const result = await service.update('p1', { title: 'New' }, ada);
+      expect(result.title).toBe('New');
+      expect(repo.save).toHaveBeenCalled();
+    });
+
+    it('forbids other users', async () => {
+      repo.findOneBy.mockResolvedValue({ id: 'p1', authorId: 'someone-else' });
+      await expect(service.update('p1', { title: 'Hack' }, ada)).rejects.toBeInstanceOf(ForbiddenException);
+      expect(repo.save).not.toHaveBeenCalled();
+    });
+
+    it('allows admins to update anything', async () => {
+      repo.findOneBy.mockResolvedValue({ id: 'p1', authorId: 'someone-else' });
+      await expect(service.update('p1', { title: 'Moderated' }, admin)).resolves.toBeDefined();
+    });
+
+    it('throws NotFound for a missing post', async () => {
+      repo.findOneBy.mockResolvedValue(null);
+      await expect(service.update('nope', {}, ada)).rejects.toBeInstanceOf(NotFoundException);
+    });
+  });
+</script>
+
+<h3>2. Resolver unit test</h3>
+<script type="text/x-code" data-lang="ts" data-file="server/src/posts/posts.resolver.spec.ts">
+  import { Test } from '@nestjs/testing';
+  import { GqlAuthGuard } from '../common/guards/gql-auth.guard.js';
+  import { PUB_SUB } from '../pubsub/pubsub.module.js';
+  import { Role } from '../users/role.enum.js';
+  import { CreatePostInput } from './dto/create-post.input.js';
+  import { Post } from './post.entity.js';
+  import { PostStatus } from './post-status.enum.js';
+  import { PostsResolver } from './posts.resolver.js';
+  import { PostsService } from './posts.service.js';
+
+  describe('PostsResolver', () => {
+    let resolver: PostsResolver;
+    const postsService = { create: vi.fn() };
+    const pubSub = { publish: vi.fn(), asyncIterableIterator: vi.fn() };
+    const user = { sub: 'u1', email: 'ada@example.com', role: Role.USER };
+    const input = { title: 'Hello', content: 'Long enough content' } as CreatePostInput;
+
+    beforeEach(async () => {
+      vi.clearAllMocks();
+      const moduleRef = await Test.createTestingModule({
+        providers: [
+          PostsResolver,
+          { provide: PostsService, useValue: postsService },
+          { provide: PUB_SUB, useValue: pubSub },
+        ],
+      })
+        // the guard needs JwtService; unit tests call methods directly, so stub it out
+        .overrideGuard(GqlAuthGuard)
+        .useValue({ canActivate: () => true })
+        .compile();
+      resolver = moduleRef.get(PostsResolver);
+    });
+
+    it('publishes postAdded for published posts', async () => {
+      const post = { id: 'p1', status: PostStatus.PUBLISHED, authorId: 'u1' } as Post;
+      postsService.create.mockResolvedValue(post);
+
+      await expect(resolver.createPost(input, user)).resolves.toBe(post);
+      expect(postsService.create).toHaveBeenCalledWith(input, 'u1');
+      expect(pubSub.publish).toHaveBeenCalledWith('postAdded', { postAdded: post });
+    });
+
+    it('does not publish drafts', async () => {
+      postsService.create.mockResolvedValue({ id: 'p2', status: PostStatus.DRAFT } as Post);
+      await resolver.createPost(input, user);
+      expect(pubSub.publish).not.toHaveBeenCalled();
+    });
+  });
+</script>
+<script type="text/x-code" data-lang="bash">
+  npm test                 # all unit tests
+  npm run test:watch       # re-run on save
+  npm run test:cov         # with a coverage report
+</script>
+<div class="callout note">
+  <strong class="title">Guards and unit tests</strong>
+  <p>Calling <code>resolver.createPost()</code> directly never <em>runs</em> <code>@UseGuards</code>, but Nest still has to <em>create</em> the guard when the testing module compiles. That's why we replace it with <code>.overrideGuard()</code>. Without that, you get <em>Nest can't resolve dependencies of the GqlAuthGuard (?)</em>. The e2e tests below check that the real guards are wired up.</p>
+</div>
+
+<h3>3. E2E tests against a real schema</h3>
+<p>First let the database path come from an environment variable. In <code>app.module.ts</code>, change the TypeORM <code>database</code> option (Chapter 21 moves this into <code>ConfigService</code>):</p>
+<script type="text/x-code" data-lang="ts" data-file="server/src/app.module.ts (TypeOrmModule.forRoot)">
+        database: process.env.DB_PATH ?? 'db.sqlite',
+</script>
+<p>Point e2e tests at a throwaway in-memory database. The seed service fills it on startup, so tests get the admin and Ada for free:</p>
+<script type="text/x-code" data-lang="ts" data-file="server/vitest.config.e2e.ts">
+  import { defineConfig } from 'vitest/config';
+
+  export default defineConfig({
+    resolve: {
+      tsconfigPaths: true,
+      alias: [{ find: /^graphql$/, replacement: 'graphql/index.js' }],
+    },
+    test: {
+      globals: true,
+      root: './',
+      include: ['**/*.e2e-spec.ts'],
+      // a fresh in-memory database for every run (the seed service fills it)
+      env: {
+        DB_PATH: ':memory:',
+        NODE_ENV: 'test',
+        JWT_SECRET: 'e2e-test-secret',
+      },
+    },
+  });
+</script>
+<script type="text/x-code" data-lang="ts" data-file="server/test/graphql.e2e-spec.ts">
+  import { INestApplication, ValidationPipe } from '@nestjs/common';
+  import { Test } from '@nestjs/testing';
+  import request from 'supertest';
+  import { App } from 'supertest/types.js';
+  import { AppModule } from '../src/app.module.js';
+
+  describe('GraphQL API (e2e)', () => {
+    let app: INestApplication<App>;
+
+    // small helper: POST a GraphQL operation, optionally with a token
+    const gql = (query: string, variables?: Record<string, unknown>, token?: string) => {
+      const req = request(app.getHttpServer()).post('/graphql');
+      if (token) req.set('Authorization', `Bearer ${token}`);
+      return req.send({ query, variables });
+    };
+
+    const login = async (email: string) => {
+      const res = await gql(
+        'mutation($input: LoginInput!) { login(input: $input) { accessToken } }',
+        { input: { email, password: 'password123' } },
+      );
+      return res.body.data.login.accessToken as string;
+    };
+
+    beforeAll(async () => {
+      const moduleRef = await Test.createTestingModule({ imports: [AppModule] }).compile();
+      app = moduleRef.createNestApplication();
+      app.useGlobalPipes(new ValidationPipe({ whitelist: true })); // same as main.ts
+      await app.init();
+    });
+
+    afterAll(async () => {
+      await app.close();
+    });
+
+    it('lists seeded posts with authors', async () => {
+      const res = await gql('{ posts(take: 5) { totalCount items { title author { name } } } }');
+      expect(res.status).toBe(200);
+      expect(res.body.errors).toBeUndefined();
+      expect(res.body.data.posts.totalCount).toBe(25);
+      expect(res.body.data.posts.items).toHaveLength(5);
+      expect(res.body.data.posts.items[0].author.name).toBeDefined();
+    });
+
+    it('rejects createPost without a token', async () => {
+      const res = await gql('mutation { createPost(input: { title: "Nope", content: "Not allowed here" }) { id } }');
+      expect(res.body.errors[0].extensions.code).toBe('UNAUTHENTICATED');
+    });
+
+    it('validates input', async () => {
+      const token = await login('ada@example.com');
+      const res = await gql('mutation { createPost(input: { title: "x", content: "short" }) { id } }', {}, token);
+      expect(res.body.errors[0].extensions.code).toBe('BAD_REQUEST');
+    });
+
+    it('creates a post for the logged-in user', async () => {
+      const token = await login('ada@example.com');
+      const res = await gql(
+        'mutation($input: CreatePostInput!) { createPost(input: $input) { title author { email } } }',
+        { input: { title: 'From e2e', content: 'Written by an automated test.' } },
+        token,
+      );
+      expect(res.body.errors).toBeUndefined();
+      expect(res.body.data.createPost.author.email).toBe('ada@example.com');
+    });
+
+    it('forbids non-admins from listing users', async () => {
+      const token = await login('ada@example.com');
+      const res = await gql('{ users { id } }', {}, token);
+      expect(res.body.errors[0].extensions.code).toBe('FORBIDDEN');
+    });
+  });
+</script>
+<script type="text/x-code" data-lang="bash">
+  npm run test:e2e
+</script>
+<div class="callout tip">
+  <strong class="title">If an assertion on <code>author.email</code> fails</strong>
+  <p>Did the Chapter 9 exercise hide <code>email</code> from strangers? Then the response is correct and the test needs updating: the token in the header belongs to Ada, so she should see her own email. Tests like this catch exactly these surprises.</p>
+</div>
+
+<h2>Part B: frontend (Vitest + Testing Library)</h2>
+
+<h3>4. Install and configure</h3>
+<p>In <code>client/</code>:</p>
+<script type="text/x-code" data-lang="bash">
+  npm i -D vitest jsdom @testing-library/react @testing-library/dom @testing-library/jest-dom @testing-library/user-event
+</script>
+<script type="text/x-code" data-lang="ts" data-file="client/vite.config.ts">
+  /// <reference types="vitest/config" />
+  import { defineConfig } from 'vite';
+  import react from '@vitejs/plugin-react';
+
+  export default defineConfig({
+    plugins: [react()],
+    test: {
+      environment: 'jsdom',
+      setupFiles: './src/test/setup.ts',
+    },
+  });
+</script>
+<p>If your <code>vite.config.ts</code> imports a different React plugin (e.g. <code>@vitejs/plugin-react-swc</code>), keep that import and only add the <code>test</code> block and the first line.</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/test/setup.ts">
+  import '@testing-library/jest-dom/vitest'; // adds matchers like toBeInTheDocument()
+</script>
+<p>Add <code>"test": "vitest"</code> to the client's <code>scripts</code>.</p>
+
+<h3>5. A plain hook test</h3>
+<script type="text/x-code" data-lang="ts" data-file="client/src/lib/useDebounced.test.ts">
+  import { act, renderHook } from '@testing-library/react';
+  import { afterEach, describe, expect, it, vi } from 'vitest';
+  import { useDebounced } from './useDebounced';
+
+  describe('useDebounced', () => {
+    afterEach(() => vi.useRealTimers());
+
+    it('only updates after the delay', () => {
+      vi.useFakeTimers();
+      const { result, rerender } = renderHook(({ v }) => useDebounced(v, 300), {
+        initialProps: { v: 'a' },
+      });
+
+      rerender({ v: 'ab' });
+      expect(result.current).toBe('a'); // not yet
+
+      act(() => vi.advanceTimersByTime(300));
+      expect(result.current).toBe('ab');
+    });
+  });
+</script>
+
+<h3>6. Testing a component with <code>MockedProvider</code></h3>
+<p><code>MockedProvider</code> replaces the network: you list the exact operations (query + variables) you expect and what each should return.</p>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/pages/LoginPage.test.tsx">
+  import { render, screen } from '@testing-library/react';
+  import userEvent from '@testing-library/user-event';
+  import { MockedProvider } from '@apollo/client/testing/react';
+  import { MemoryRouter } from 'react-router';
+  import { describe, expect, it } from 'vitest';
+  import { AuthProvider } from '../auth/AuthContext';
+  import { LOGIN } from '../graphql/auth';
+  import { LoginPage } from './LoginPage';
+
+  const mocks = [
+    {
+      request: {
+        query: LOGIN,
+        variables: { input: { email: 'ada@example.com', password: 'wrong-password' } },
+      },
+      result: {
+        errors: [{ message: 'Invalid email or password', extensions: { code: 'UNAUTHENTICATED' } }],
+      },
+    },
+  ];
+
+  function renderLogin() {
+    return render(
+      <MockedProvider mocks={mocks}>
+        <MemoryRouter>
+          <AuthProvider>
+            <LoginPage />
+          </AuthProvider>
+        </MemoryRouter>
+      </MockedProvider>,
+    );
+  }
+
+  describe('LoginPage', () => {
+    it('shows the server error for bad credentials', async () => {
+      const user = userEvent.setup();
+      renderLogin();
+
+      await user.type(screen.getByPlaceholderText('Password'), 'wrong-password');
+      await user.click(screen.getByRole('button', { name: 'Log in' }));
+
+      expect(await screen.findByText('Invalid email or password')).toBeInTheDocument();
+    });
+  });
+</script>
+<script type="text/x-code" data-lang="bash">
+  npm test
+</script>
+<div class="callout warn">
+  <strong class="title">"No more mocked responses for the query"</strong>
+  <p>This means the operation or its variables didn't match any mock <em>exactly</em>. Log the variables your component actually sends and copy them into the mock. Successful mock results must also include <code>__typename</code> on every object, because Apollo adds it to the queries.</p>
+</div>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> E2E: Ada can't delete Admin's post</summary>
+<p>Log in as admin, create a post, log in as Ada, call <code>deletePost</code> with that id, and expect <code>FORBIDDEN</code>. Then log in as admin again and delete it successfully.</p>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Component: a successful login stores the token</summary>
+<p>Add a second mock with the right password whose result is <code>{'{'} data: {'{'} login: {'{'} __typename: 'AuthPayload', accessToken: 'tok', user: {'{'} __typename: 'User', id: '1', name: 'Ada', email: 'ada@example.com', role: 'USER' {'}'} {'}'} {'}'} {'}'}</code>. After clicking, assert <code>localStorage.getItem('devnotes.token') === 'tok'</code> (use <code>waitFor</code>).</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why use an in-memory database for e2e tests?</summary>
+<p>Each run starts from the same seeded state, runs fast, and never touches your development data. In CI against Postgres, use a throwaway database per run instead.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

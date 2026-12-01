@@ -1,0 +1,415 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>14. Queries, Mutations &amp; the Cache · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="14-queries-mutations">
+<main><article>
+
+<p class="eyebrow">Chapter 14</p>
+<h1>Queries, Mutations &amp; the Cache</h1>
+<p class="lead">Turn the single-file demo into real components. You'll write fragments, send authenticated mutations, keep the UI in sync with refetching, cache eviction and automatic normalization, and make it feel instant with optimistic updates.</p>
+<div class="chapter-meta"><span>⏱ 60 min</span><span>🛠 Hands-on</span><span>⭐ Core concept</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>Organizing operations and fragments in their own files</li>
+    <li>Adding an <code>Authorization</code> header with an <code>ApolloLink</code></li>
+    <li><code>useMutation</code> and three ways to update the UI after a change</li>
+    <li>Optimistic responses</li>
+    <li>Fetch policies and reading GraphQL errors</li>
+  </ul>
+</div>
+
+<h2>1. Send the token with every request</h2>
+<p>Mutations need a logged-in user. We'll build a proper login page in the next chapter. For now, add a link that reads a token from <code>localStorage</code>:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/auth/token.ts">
+  export const TOKEN_KEY = 'devnotes.token';
+
+  export const getToken = (): string | null => localStorage.getItem(TOKEN_KEY);
+  export const setToken = (token: string): void => localStorage.setItem(TOKEN_KEY, token);
+  export const clearToken = (): void => localStorage.removeItem(TOKEN_KEY);
+</script>
+<script type="text/x-code" data-lang="ts" data-file="client/src/apollo.ts">
+  import { ApolloClient, ApolloLink, HttpLink, InMemoryCache } from '@apollo/client';
+  import { getToken } from './auth/token';
+
+  export const GRAPHQL_HTTP_URL: string =
+    import.meta.env.VITE_GRAPHQL_URL ?? 'http://localhost:3000/graphql';
+
+  // Runs before every operation: adds "Authorization: Bearer <token>" if we have one
+  const authLink = new ApolloLink((operation, forward) => {
+    const token = getToken();
+    operation.setContext(({ headers = {} }) => ({
+      headers: {
+        ...headers,
+        ...(token ? { authorization: `Bearer ${token}` } : {}),
+      },
+    }));
+    return forward(operation);
+  });
+
+  const httpLink = new HttpLink({ uri: GRAPHQL_HTTP_URL });
+
+  export const client = new ApolloClient({
+    link: ApolloLink.from([authLink, httpLink]), // order matters: auth → http
+    cache: new InMemoryCache(),
+  });
+</script>
+<p><strong>Temporary token:</strong> in Apollo Sandbox, run the <code>login</code> mutation for <code>ada@example.com</code> / <code>password123</code> and copy <code>accessToken</code>. Then in your React app's DevTools console run the following, and reload:</p>
+<script type="text/x-code" data-lang="js" data-file="Browser console (localhost:5173)">
+  localStorage.setItem('devnotes.token', 'PASTE_TOKEN_HERE');
+</script>
+
+<h2>2. Operations and fragments in one place</h2>
+<p>Keep GraphQL documents out of components. A <strong>fragment</strong> describes the fields a <code>PostCard</code> needs, and every query that renders cards spreads it:</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/graphql/posts.ts">
+  import { gql } from '@apollo/client';
+
+  // ---- Types (hand-written for now; generated in Chapter 17) ----
+  export type PostStatus = 'DRAFT' | 'PUBLISHED' | 'ARCHIVED';
+
+  export type PostCardFields = {
+    __typename?: 'Post';
+    id: string;
+    title: string;
+    excerpt: string;
+    status: PostStatus;
+    createdAt: string;
+    readingTimeMinutes: number;
+    author: { __typename?: 'User'; id: string; name: string };
+  };
+
+  export type GetPostsData = {
+    posts: { totalCount: number; hasMore: boolean; items: PostCardFields[] };
+  };
+  export type GetPostsVars = {
+    skip?: number;
+    take?: number;
+    search?: string;
+    status?: PostStatus;
+    authorId?: string;
+  };
+
+  // ---- Documents ----
+  export const POST_CARD_FIELDS = gql`
+    fragment PostCardFields on Post {
+      id
+      title
+      excerpt(length: 140)
+      status
+      createdAt
+      readingTimeMinutes
+      author { id name }
+    }
+  `;
+
+  export const GET_POSTS = gql`
+    query GetPosts($skip: Int, $take: Int, $search: String, $status: PostStatus, $authorId: ID) {
+      posts(skip: $skip, take: $take, search: $search, status: $status, authorId: $authorId) {
+        totalCount
+        hasMore
+        items { ...PostCardFields }
+      }
+    }
+    ${POST_CARD_FIELDS}
+  `;
+
+  export const CREATE_POST = gql`
+    mutation CreatePost($input: CreatePostInput!) {
+      createPost(input: $input) { ...PostCardFields }
+    }
+    ${POST_CARD_FIELDS}
+  `;
+
+  export const SET_POST_STATUS = gql`
+    mutation SetPostStatus($id: ID!, $status: PostStatus!) {
+      updatePost(id: $id, input: { status: $status }) { id status }
+    }
+  `;
+
+  export const DELETE_POST = gql`
+    mutation DeletePost($id: ID!) {
+      deletePost(id: $id)
+    }
+  `;
+</script>
+
+<h2>3. A helper to read errors</h2>
+<p>Apollo Client 4 wraps server errors in a <code>CombinedGraphQLErrors</code> object. This helper pulls out the messages, including the validation <code>details</code> our server sends (Chapter 10):</p>
+<script type="text/x-code" data-lang="ts" data-file="client/src/lib/errors.ts">
+  import { CombinedGraphQLErrors } from '@apollo/client';
+
+  export function errorMessage(error: unknown): string {
+    if (CombinedGraphQLErrors.is(error)) {
+      return error.errors
+        .map((e) => {
+          const details = e.extensions?.details;
+          return Array.isArray(details) ? details.join(', ') : e.message;
+        })
+        .join('\n');
+    }
+    return error instanceof Error ? error.message : String(error);
+  }
+
+  export function errorCode(error: unknown): string | undefined {
+    if (CombinedGraphQLErrors.is(error)) {
+      return error.errors[0]?.extensions?.code as string | undefined;
+    }
+    return undefined;
+  }
+</script>
+
+<h2>4. The post card: optimistic update + delete</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/components/PostCard.tsx">
+  import { useState } from 'react';
+  import { useMutation } from '@apollo/client/react';
+  import { DELETE_POST, SET_POST_STATUS, type PostCardFields, type PostStatus } from '../graphql/posts';
+  import { errorMessage } from '../lib/errors';
+
+  type SetStatusData = { updatePost: { __typename?: 'Post'; id: string; status: PostStatus } };
+  type SetStatusVars = { id: string; status: PostStatus };
+
+  export function PostCard({ post, canEdit = true }: { post: PostCardFields; canEdit?: boolean }) {
+    const [error, setError] = useState<string | null>(null);
+    const [setStatus] = useMutation<SetStatusData, SetStatusVars>(SET_POST_STATUS);
+    const [deletePost, { loading: deleting }] = useMutation<{ deletePost: boolean }, { id: string }>(DELETE_POST);
+
+    const nextStatus: PostStatus = post.status === 'PUBLISHED' ? 'DRAFT' : 'PUBLISHED';
+
+    async function toggleStatus() {
+      setError(null);
+      try {
+        await setStatus({
+          variables: { id: post.id, status: nextStatus },
+          // Pretend the server already said yes → UI updates instantly.
+          // If the server fails, Apollo rolls this back automatically.
+          optimisticResponse: {
+            updatePost: { __typename: 'Post', id: post.id, status: nextStatus },
+          },
+        });
+      } catch (e) {
+        setError(errorMessage(e));
+      }
+    }
+
+    async function remove() {
+      if (!confirm(`Delete "${post.title}"?`)) return;
+      setError(null);
+      try {
+        await deletePost({
+          variables: { id: post.id },
+          // deletePost returns a Boolean, so Apollo can't update the cache by itself.
+          // We remove the Post object; lists that referenced it drop it automatically.
+          update(cache, { data }) {
+            if (data?.deletePost) {
+              cache.evict({ id: cache.identify({ __typename: 'Post', id: post.id }) });
+              cache.gc();
+            }
+          },
+        });
+      } catch (e) {
+        setError(errorMessage(e));
+      }
+    }
+
+    return (
+      <article className="card">
+        <div className="row">
+          <h3 style={{ flex: 1 }}>{post.title}</h3>
+          <span className={`badge ${post.status}`}>{post.status}</span>
+        </div>
+        <p className="muted">
+          by {post.author.name} · {new Date(post.createdAt).toLocaleDateString()} ·{' '}
+          {post.readingTimeMinutes} min read
+        </p>
+        <p>{post.excerpt}</p>
+        {canEdit && (
+          <div className="row">
+            <button className="secondary" onClick={toggleStatus}>
+              {post.status === 'PUBLISHED' ? 'Unpublish' : 'Publish'}
+            </button>
+            <button className="secondary" onClick={remove} disabled={deleting}>
+              Delete
+            </button>
+          </div>
+        )}
+        {error && <p className="error">{error}</p>}
+      </article>
+    );
+  }
+</script>
+<p>Notice that toggling status needs <strong>no cache code at all</strong>. The mutation returns <code>{ id status }</code>, Apollo finds <code>Post:&lt;id&gt;</code> in the cache, updates <code>status</code>, and every component showing that post re-renders.</p>
+
+<h2>5. The list</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/components/PostList.tsx">
+  import { useQuery } from '@apollo/client/react';
+  import { GET_POSTS, type GetPostsData, type GetPostsVars } from '../graphql/posts';
+  import { errorMessage } from '../lib/errors';
+  import { PostCard } from './PostCard';
+
+  export function PostList({ variables = { take: 10 } }: { variables?: GetPostsVars }) {
+    const { data, loading, error, refetch } = useQuery<GetPostsData, GetPostsVars>(GET_POSTS, {
+      variables,
+      fetchPolicy: 'cache-and-network', // show cached data now, refresh in the background
+    });
+
+    if (loading && !data) return <p>Loading posts…</p>;
+    if (error && !data) return <p className="error">{errorMessage(error)}</p>;
+
+    return (
+      <section>
+        <div className="row">
+          <p className="muted" style={{ flex: 1 }}>{data?.posts.totalCount ?? 0} posts</p>
+          <button className="secondary" onClick={() => void refetch()}>Refresh</button>
+        </div>
+        {data?.posts.items.map((post) => <PostCard key={post.id} post={post} />)}
+      </section>
+    );
+  }
+</script>
+
+<h2>6. Creating posts</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/components/NewPostForm.tsx">
+  import { useState, type FormEvent } from 'react';
+  import { useMutation } from '@apollo/client/react';
+  import { CREATE_POST, type PostCardFields, type PostStatus } from '../graphql/posts';
+  import { errorMessage } from '../lib/errors';
+
+  type CreatePostData = { createPost: PostCardFields };
+  type CreatePostVars = { input: { title: string; content: string; status?: PostStatus } };
+
+  export function NewPostForm() {
+    const [title, setTitle] = useState('');
+    const [content, setContent] = useState('');
+    const [status, setStatus] = useState<PostStatus>('PUBLISHED');
+
+    const [createPost, { loading, error }] = useMutation<CreatePostData, CreatePostVars>(CREATE_POST, {
+      // A new item changes which posts belong in the list, and the cache can't
+      // guess where it goes, so re-run the list query by its operation name.
+      refetchQueries: ['GetPosts'],
+    });
+
+    async function onSubmit(e: FormEvent<HTMLFormElement>) {
+      e.preventDefault();
+      try {
+        await createPost({ variables: { input: { title, content, status } } });
+        setTitle('');
+        setContent('');
+      } catch {
+        /* shown below via `error` */
+      }
+    }
+
+    return (
+      <form className="card stack" onSubmit={onSubmit}>
+        <h3>New post</h3>
+        <input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} />
+        <textarea placeholder="Write something (10+ characters)…" rows={4} value={content} onChange={(e) => setContent(e.target.value)} />
+        <div className="row">
+          <select value={status} onChange={(e) => setStatus(e.target.value as PostStatus)}>
+            <option value="PUBLISHED">Published</option>
+            <option value="DRAFT">Draft</option>
+          </select>
+          <button type="submit" disabled={loading}>{loading ? 'Saving…' : 'Create post'}</button>
+        </div>
+        {error && <p className="error">{errorMessage(error)}</p>}
+      </form>
+    );
+  }
+</script>
+
+<h2>7. Put it together</h2>
+<script type="text/x-code" data-lang="tsx" data-file="client/src/App.tsx">
+  import { NewPostForm } from './components/NewPostForm';
+  import { PostList } from './components/PostList';
+
+  export default function App() {
+    return (
+      <main className="container">
+        <h1>DevNotes</h1>
+        <NewPostForm />
+        <PostList />
+      </main>
+    );
+  }
+</script>
+<p>Try everything:</p>
+<ul>
+  <li>Create a post with a 2-letter title. The server's validation message appears under the form.</li>
+  <li>Create a valid post. The list refetches and shows it.</li>
+  <li>Toggle <em>Publish</em>. The badge flips instantly (optimistic), then confirms.</li>
+  <li>Toggle a post <strong>written by Admin</strong> while logged in as Ada. It flips optimistically, then <strong>flips back</strong> with a "You can only modify your own posts" error. That's the rollback in action.</li>
+  <li>Delete one of your posts. It disappears without a refetch.</li>
+</ul>
+
+<h2>8. Updating the UI after a mutation: decision guide</h2>
+<table>
+  <thead><tr><th>Situation</th><th>What to do</th></tr></thead>
+  <tbody>
+    <tr><td>Mutation <strong>edits</strong> an existing object and returns its <code>id</code> + changed fields</td><td>Nothing. Normalization updates it automatically.</td></tr>
+    <tr><td>Mutation <strong>adds</strong> an item to a list</td><td><code>refetchQueries</code> (simple), or <code>update</code> + <code>cache.modify</code> to insert it (no extra request)</td></tr>
+    <tr><td>Mutation <strong>removes</strong> an item</td><td><code>update</code> → <code>cache.evict</code> + <code>cache.gc()</code></td></tr>
+    <tr><td>Many unrelated things changed (e.g. after login)</td><td><code>client.resetStore()</code></td></tr>
+  </tbody>
+</table>
+
+<h2>9. Fetch policies</h2>
+<table>
+  <thead><tr><th>fetchPolicy</th><th>Behavior</th><th>Good for</th></tr></thead>
+  <tbody>
+    <tr><td><code>cache-first</code> (default)</td><td>Use the cache if it has everything; otherwise go to the network</td><td>Data that rarely changes</td></tr>
+    <tr><td><code>cache-and-network</code></td><td>Return cached data immediately, <em>and</em> refresh from the network</td><td>Feeds and dashboards</td></tr>
+    <tr><td><code>network-only</code></td><td>Always fetch; still writes to the cache</td><td>Must-be-fresh screens</td></tr>
+    <tr><td><code>no-cache</code></td><td>Always fetch; don't store in the cache</td><td>One-off sensitive data</td></tr>
+    <tr><td><code>cache-only</code></td><td>Never fetch</td><td>Reading data you know is cached</td></tr>
+  </tbody>
+</table>
+<p>Other useful <code>useQuery</code> options: <code>pollInterval: 10000</code> (re-fetch every 10s), <code>skip: true</code> (don't run yet), and <code>errorPolicy: 'all'</code> (keep partial <code>data</code> alongside <code>errors</code>).</p>
+
+<h2>Exercises</h2>
+<details class="exercise"><summary><span class="tag">Exercise</span> Insert the new post into the cache instead of refetching</summary>
+<p>Replace <code>refetchQueries</code> with an <code>update</code> function that prepends the new post to every cached <code>posts</code> list:</p>
+<script type="text/x-code" data-lang="ts" data-file="NewPostForm.tsx (useMutation options)">
+  update(cache, { data }) {
+    const newPost = data?.createPost;
+    if (!newPost) return;
+    cache.modify({
+      fields: {
+        posts(existing: { items: unknown[]; totalCount: number } | undefined, { toReference }) {
+          if (!existing) return existing;
+          return {
+            ...existing,
+            items: [toReference(newPost), ...existing.items],
+            totalCount: existing.totalCount + 1,
+          };
+        },
+      },
+    });
+  },
+</script>
+<p>Trade-off: this saves a request, but you're now responsible for correctness (e.g. a <em>draft</em> shouldn't appear in a list filtered to <code>PUBLISHED</code>).</p>
+</details>
+<details class="exercise"><summary><span class="tag">Exercise</span> Make <em>Refresh</em> show a spinner</summary>
+<p>Use the <code>networkStatus</code> from <code>useQuery</code>. While it equals <code>NetworkStatus.refetch</code> (import <code>NetworkStatus</code> from <code>@apollo/client</code>), disable the button and change its text.</p>
+</details>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why did toggling status update the UI without any cache code, but deleting needed <code>cache.evict</code>?</summary>
+<p><code>updatePost</code> returns the post's <code>id</code> and new <code>status</code>, so Apollo can merge it into <code>Post:id</code>. <code>deletePost</code> returns only <code>true</code>: nothing tells the cache which object went away.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> Why must <code>optimisticResponse</code> include <code>__typename</code> and <code>id</code>?</summary>
+<p>Apollo writes the optimistic result into the cache like a real response, and needs both to compute the cache key <code>Post:id</code>.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

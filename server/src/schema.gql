@@ -1,0 +1,146 @@
+# ------------------------------------------------------
+# THIS FILE WAS AUTOMATICALLY GENERATED (DO NOT MODIFY)
+# ------------------------------------------------------
+
+type AuthPayload {
+  accessToken: String!
+  user: User!
+}
+
+"""Data needed to create a post"""
+input CreatePostInput {
+  content: String!
+  coverUrl: String
+
+  """Defaults to DRAFT"""
+  status: PostStatus
+  title: String!
+}
+
+"""
+A date-time string at UTC, such as 2019-12-03T09:54:33Z, compliant with the date-time format.
+"""
+scalar DateTime
+
+"""A 6-digit hex color, e.g. #e10098"""
+scalar HexColor
+
+input LoginInput {
+  email: String!
+  password: String!
+}
+
+type Mutation {
+  """Create a new post"""
+  createPost(input: CreatePostInput!): Post!
+
+  """Returns true if a post was deleted"""
+  deletePost(id: ID!): Boolean!
+  login(input: LoginInput!): AuthPayload!
+  register(input: RegisterInput!): AuthPayload!
+  setAccentColor(color: HexColor!): User!
+  updatePost(id: ID!, input: UpdatePostInput!): Post!
+}
+
+"""An object with a unique ID"""
+interface Node {
+  id: ID!
+}
+
+type PaginatedPosts {
+  hasMore: Boolean!
+  items: [Post!]!
+  totalCount: Int!
+}
+
+"""A blog post"""
+type Post implements Node {
+  author: User!
+  content: String!
+
+  """Optional cover image URL"""
+  coverUrl: String
+  createdAt: DateTime!
+  excerpt(length: Int! = 40): String!
+  id: ID!
+  readingTimeMinutes: Int!
+  status: PostStatus!
+  title: String!
+  updatedAt: DateTime!
+  views: Int!
+}
+
+"""Publication state of a post"""
+enum PostStatus {
+  ARCHIVED
+  DRAFT
+  PUBLISHED
+}
+
+type Query {
+  add(a: Int!, b: Int!): Int!
+
+  """A friendly greeting"""
+  hello(name: String! = "world"): String!
+
+  """The logged-in user"""
+  me: User
+
+  """Fetch any object by id"""
+  node(id: ID!): Node
+  post(id: ID!): Post
+  posts(
+    authorId: ID
+
+    """Matches title or content"""
+    search: String
+    skip: Int! = 0
+    status: PostStatus
+    take: Int! = 10
+  ): PaginatedPosts!
+
+  """Search users and posts at once"""
+  search(term: String!): [SearchResult!]!
+  serverTime: DateTime!
+  user(id: ID!): User
+  users: [User!]!
+}
+
+input RegisterInput {
+  email: String!
+  name: String!
+  password: String!
+}
+
+enum Role {
+  ADMIN
+  USER
+}
+
+union SearchResult = Post | User
+
+type Subscription {
+  """
+  Fires when a published post is created. Optionally only for one author.
+  """
+  postAdded(authorId: ID): Post!
+}
+
+input UpdatePostInput {
+  content: String
+  coverUrl: String
+
+  """Defaults to DRAFT"""
+  status: PostStatus
+  title: String
+}
+
+type User implements Node {
+  accentColor: HexColor
+  createdAt: DateTime!
+  email: String!
+  id: ID!
+  name: String!
+  posts: [Post!]!
+  role: Role!
+}

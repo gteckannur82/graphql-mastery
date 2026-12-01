@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3. Environment &amp; Project Setup · GraphQL Mastery</title>
+<script>document.documentElement.setAttribute("data-theme",localStorage.getItem("gqlm-theme")||(matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"))</script>
+<link rel="stylesheet" href="../assets/style.css">
+</head>
+<body data-root="../" data-page="03-setup">
+<main><article>
+
+<p class="eyebrow">Chapter 3</p>
+<h1>Environment &amp; Project Setup</h1>
+<p class="lead">Install the tools, generate the NestJS project, and learn just enough NestJS (modules, providers, decorators, dependency injection) to follow the rest of the guide.</p>
+<div class="chapter-meta"><span>⏱ 25 min</span><span>🛠 Hands-on</span></div>
+
+<div class="objectives">
+  <h4>You will learn</h4>
+  <ul>
+    <li>Which tools to install and how to check them</li>
+    <li>How to scaffold a NestJS app with the Nest CLI</li>
+    <li>The NestJS building blocks: modules, providers, controllers/resolvers</li>
+    <li>How dependency injection works in Nest</li>
+  </ul>
+</div>
+
+<h2>1. Install the tools</h2>
+<table>
+  <thead><tr><th>Tool</th><th>Why</th><th>Check</th></tr></thead>
+  <tbody>
+    <tr><td><strong>Node.js 22 LTS</strong> (or 20)</td><td>Runs NestJS, Vite and all tooling</td><td><code>node -v</code></td></tr>
+    <tr><td><strong>npm</strong> (ships with Node)</td><td>Installs packages</td><td><code>npm -v</code></td></tr>
+    <tr><td><strong>VS Code</strong></td><td>Editor with great TypeScript support</td><td>–</td></tr>
+    <tr><td><strong>Git</strong> (optional)</td><td>Commit after each chapter so you can roll back</td><td><code>git --version</code></td></tr>
+  </tbody>
+</table>
+<p>Recommended VS Code extensions:</p>
+<ul>
+  <li><strong>GraphQL: Language Feature Support</strong> and <strong>GraphQL: Syntax Highlighting</strong> (by GraphQL Foundation): autocomplete and validation in <code>.graphql</code> files and <code>gql</code> tags.</li>
+  <li><strong>ESLint</strong> and <strong>Prettier</strong>: both are set up in the generated projects.</li>
+</ul>
+
+<h2>2. Create the workspace</h2>
+<p>We'll keep the backend and frontend side by side in one folder. Open a terminal in your <code>learn_graphql</code> folder (the one containing this guide):</p>
+<script type="text/x-code" data-lang="bash">
+  cd learn_graphql
+</script>
+
+<h2>3. Generate the NestJS server</h2>
+<p>Use <code>npx</code> so you don't need a global install. When it asks for a package manager, pick <strong>npm</strong>.</p>
+<script type="text/x-code" data-lang="bash">
+  npx @nestjs/cli@latest new server --package-manager npm --skip-git
+</script>
+<p><code>--skip-git</code> stops the CLI from creating a separate git repository inside <code>server/</code>, because we'll use one repository for the whole workspace. This creates <code>server/</code> and installs its dependencies. Start it in watch mode:</p>
+<script type="text/x-code" data-lang="bash">
+  cd server
+  npm run start:dev
+</script>
+<p>Open <a href="http://localhost:3000" target="_blank" rel="noopener">http://localhost:3000</a>. You should see <strong>Hello World!</strong>. Leave this terminal running. Nest recompiles and restarts on every save.</p>
+
+<div class="callout warn">
+  <strong class="title">Windows: "running scripts is disabled on this system"</strong>
+  <p>If PowerShell blocks <code>npx</code> or <code>nest</code>, run this once and reopen the terminal:</p>
+  <script type="text/x-code" data-lang="powershell">
+    Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+  </script>
+</div>
+
+<h2>4. What got generated</h2>
+<script type="text/x-code" data-lang="text" data-file="server/">
+  server/
+  ├── src/
+  │   ├── app.controller.ts      ← handles GET /  (REST)
+  │   ├── app.controller.spec.ts ← unit test (Vitest)
+  │   ├── app.module.ts          ← root module
+  │   ├── app.service.ts         ← business logic
+  │   └── main.ts                ← entry point: creates & starts the app
+  ├── test/                      ← end-to-end tests
+  ├── AGENTS.md, CLAUDE.md       ← notes for AI coding assistants (optional)
+  ├── nest-cli.json
+  ├── package.json               ← "type": "module" → ES modules
+  ├── tsconfig.json
+  ├── vitest.config.ts           ← unit test config
+  └── vitest.config.e2e.ts       ← e2e test config
+</script>
+
+<h2>5. Three things that are new in NestJS 12</h2>
+<p>This guide uses <strong>NestJS 12</strong>, which is what <code>@nestjs/cli@latest</code> generates. If you've seen older NestJS tutorials, three things are different:</p>
+<table>
+  <thead><tr><th>Change</th><th>What it means for you</th></tr></thead>
+  <tbody>
+    <tr><td><strong>ES modules</strong></td><td>Relative imports end in <code>.js</code>, even though the files are <code>.ts</code>: <code>import {'{'} PostsService {'}'} from './posts.service.js'</code>. TypeScript maps it to the <code>.ts</code> file. <code>__dirname</code> doesn't exist; use <code>import.meta.dirname</code>.</td></tr>
+    <tr><td><strong>Vitest</strong> instead of Jest</td><td>Mocks are <code>vi.fn()</code>, not <code>jest.fn()</code> (Chapter 19).</td></tr>
+    <tr><td><strong>Strict TypeScript</strong></td><td><code>strict: true</code> is on (except property initialization), so a few types must be spelled out explicitly.</td></tr>
+  </tbody>
+</table>
+
+<h3>Remove the optional monitoring module</h3>
+<p>The CLI wires in <code>@nestjs/observe</code>, a hosted monitoring service that needs an account. This guide doesn't use it. Remove it so your files match the guide:</p>
+<script type="text/x-code" data-lang="bash">
+  npm uninstall @nestjs/observe
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts">
+  import { Module } from '@nestjs/common';
+  import { AppController } from './app.controller.js';
+  import { AppService } from './app.service.js';
+
+  @Module({
+    imports: [],
+    controllers: [AppController],
+    providers: [AppService],
+  })
+  export class AppModule {}
+</script>
+<script type="text/x-code" data-lang="ts" data-file="src/main.ts">
+  import { NestFactory } from '@nestjs/core';
+  import { AppModule } from './app.module.js';
+
+  async function bootstrap() {
+    const app = await NestFactory.create(AppModule);
+    await app.listen(process.env.PORT ?? 3000);
+  }
+  await bootstrap();
+</script>
+<p>The generated <code>AGENTS.md</code> also mentions Observe. You can delete that section, or the whole file if you don't use AI assistants.</p>
+
+<h3>npm may block install scripts</h3>
+<p>Recent npm versions don't run packages' install scripts unless you approve them. Most packages don't need one. The SQLite driver in Chapter 7 does, and the guide tells you when. If you ever see <code>install scripts blocked … not covered by allowScripts</code>, run <code>npm install-scripts ls</code> to see which packages it means.</p>
+
+<h2>6. NestJS in 5 minutes</h2>
+<p>NestJS organizes code into three kinds of classes. Once you get these, the GraphQL parts are easy.</p>
+
+<h3>Providers (services): where logic lives</h3>
+<p>A class marked <code>@Injectable()</code> can be <em>injected</em> into other classes. Services hold business logic and data access.</p>
+<script type="text/x-code" data-lang="ts" data-file="src/app.service.ts">
+  import { Injectable } from '@nestjs/common';
+
+  @Injectable()
+  export class AppService {
+    getHello(): string {
+      return 'Hello World!';
+    }
+  }
+</script>
+
+<h3>Controllers / resolvers: the entry points</h3>
+<p>For REST, a <strong>controller</strong> maps HTTP routes to methods. For GraphQL you'll write <strong>resolvers</strong> instead, which map schema fields to methods. Both receive services through their constructor:</p>
+<script type="text/x-code" data-lang="ts" data-file="src/app.controller.ts">
+  import { Controller, Get } from '@nestjs/common';
+  import { AppService } from './app.service.js';
+
+  @Controller()
+  export class AppController {
+    // Nest sees the constructor parameter type and injects an AppService instance
+    constructor(private readonly appService: AppService) {}
+
+    @Get()
+    getHello(): string {
+      return this.appService.getHello();
+    }
+  }
+</script>
+
+<h3>Modules: how things are grouped</h3>
+<p>A module bundles related controllers, resolvers and providers. Each feature (users, posts, auth) gets its own module, and the root <code>AppModule</code> imports them all.</p>
+<script type="text/x-code" data-lang="ts" data-file="src/app.module.ts">
+  import { Module } from '@nestjs/common';
+  import { AppController } from './app.controller.js';
+  import { AppService } from './app.service.js';
+
+  @Module({
+    imports: [],                 // other modules this module uses
+    controllers: [AppController],
+    providers: [AppService],     // services, resolvers, guards…
+    // exports: [AppService],    // make providers available to importing modules
+  })
+  export class AppModule {}
+</script>
+
+<h3>Dependency injection in one picture</h3>
+<figure class="diagram">
+<svg viewBox="0 0 700 170" role="img" aria-label="The Nest container creates a UsersService once and injects it into both the UsersResolver and the AuthService">
+  <defs><marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" class="d-arrow-accent"/></marker></defs>
+  <rect x="10" y="50" width="200" height="70" rx="10" class="d-box"/>
+  <text x="30" y="80" class="d-text">Nest IoC container</text>
+  <text x="30" y="100" class="d-sub">creates each provider once</text>
+  <path d="M212 85 H 268" class="d-line-accent" marker-end="url(#a3)"/>
+  <rect x="270" y="50" width="160" height="70" rx="10" class="d-box-accent"/>
+  <text x="292" y="90" class="d-mono">UsersService</text>
+  <path d="M432 75 L 488 40" class="d-line-accent" marker-end="url(#a3)"/>
+  <path d="M432 95 L 488 130" class="d-line-accent" marker-end="url(#a3)"/>
+  <rect x="490" y="10" width="200" height="56" rx="10" class="d-box"/>
+  <text x="510" y="44" class="d-mono">UsersResolver(users)</text>
+  <rect x="490" y="104" width="200" height="56" rx="10" class="d-box"/>
+  <text x="510" y="138" class="d-mono">AuthService(users)</text>
+</svg>
+<figcaption>You never write <code>new UsersService()</code>. You declare what you need in the constructor and Nest provides it.</figcaption>
+</figure>
+
+<h3>Generating code with the CLI</h3>
+<p>The Nest CLI creates files and registers them in modules for you. You'll use these a lot:</p>
+<script type="text/x-code" data-lang="bash">
+  npx nest g module posts          # src/posts/posts.module.ts (+ adds to AppModule)
+  npx nest g service posts         # src/posts/posts.service.ts (+ adds to PostsModule)
+  npx nest g resolver posts        # src/posts/posts.resolver.ts
+  # add --no-spec to skip generating test files
+</script>
+
+<h2>7. Optional: clean up and commit</h2>
+<p>We'll keep the default REST controller for now (it's handy as a health check). Because we used <code>--skip-git</code>, there's no <code>.gitignore</code> yet. Create one in the <code>learn_graphql</code> folder so dependencies, build output and secrets never get committed:</p>
+<script type="text/x-code" data-lang="text" data-file="learn_graphql/.gitignore">
+  node_modules/
+  dist/
+  coverage/
+  .env
+  *.sqlite
+  *.log
+</script>
+<p>Then initialize git so you can commit after each chapter:</p>
+<script type="text/x-code" data-lang="bash">
+  cd ..            # back to learn_graphql
+  git init
+  git add .
+  git commit -m "chapter 3: scaffold NestJS server"
+</script>
+<div class="callout note">
+  <strong class="title">The React app comes later</strong>
+  <p>You'll create <code>client/</code> with Vite in Chapter 13, once the API has real data to show.</p>
+</div>
+
+<h2>Check yourself</h2>
+<details class="quiz"><summary><span class="tag">Quiz</span> What does <code>@Injectable()</code> do?</summary>
+<p>It marks a class as a provider that Nest's dependency-injection container can create and inject into other classes' constructors.</p>
+</details>
+<details class="quiz"><summary><span class="tag">Quiz</span> UsersModule has a UsersService that AuthModule needs. What two things must you do?</summary>
+<p>Add <code>UsersService</code> to UsersModule's <code>exports</code>, and add <code>UsersModule</code> to AuthModule's <code>imports</code>.</p>
+</details>
+
+</article></main>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/highlight.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/graphql.min.js" defer></script>
+<script src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.11.1/build/languages/powershell.min.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>
